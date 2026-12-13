@@ -1,0 +1,15 @@
+; Flisp Standard Library — Clocks, monotonic timing, and sleeping
+(module std::time
+  (export monotonic-now-ns wall-now-ns elapsed-ns sleep-ms!)
+
+  (defn monotonic-now-ns () U64
+    (clock-monotonic-ns))
+
+  (defn wall-now-ns () U64
+    (clock-wall-ns))
+
+  (defn elapsed-ns ((start-ns U64)) U64
+    (- (clock-monotonic-ns) start-ns))
+
+  (defn sleep-ms! ((ms U64)) Unit
+    (sleep-ms ms)))

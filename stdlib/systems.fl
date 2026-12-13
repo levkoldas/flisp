@@ -1,0 +1,51 @@
+; Flisp Standard Library — Scoped scratch storage, protected resources, and systems helpers
+(module std::systems
+  (import std::core (Pair make-Pair))
+  (export scratch-prefix-sum timed-measure-ns bracket-resource par-pair retry-n)
+
+  ; Demonstrates non-escaping `with-scratch` scoped temporary pointer-free storage!
+  (defn scratch-prefix-sum ((n USize)) U64
+    (with-scratch (tmp U64 n)
+      (loop ((i 0))
+        (if (< i n)
+            (begin
+              (scratch-set! tmp i (+ (as-u64 i) 1u64))
+              (recur (+ i 1)))
+            ()))
+      (loop ((i 0) (acc 0u64))
+        (if (< i n)
+            (recur (+ i 1) (+ acc (scratch-ref tmp i)))
+            acc))))
+
+  (defn timed-measure-ns ((thunk (Fn () Unit))) U64
+    (let ((t0 (clock-monotonic-ns)))
+      (thunk)
+      (- (clock-monotonic-ns) t0)))
+
+  ; Protected RAII resource bracket: guarantees `release` runs on normal exit or exception.
+  (defn (bracket-resource R Out)
+      ((acquire (Fn () R)) (release (Fn (R) Unit ! (Read Write Alloc Io))) (body (Fn (R) Out))) Out
+    (let ((res (acquire)))
+      (with-resource
+        (fn () Unit ())
+        (fn () Out (body res))
+        (fn () Unit (release res)))))
+
+  ; Structured concurrency combinator: runs two thunks concurrently in a task scope and returns their pair.
+  (defn (par-pair A B) ((left (Fn () A)) (right (Fn () B))) (Pair A B)
+    (with-task-scope (sc)
+      (let* ((ta (scope-spawn sc left))
+             (tb (scope-spawn sc right)))
+        (make-Pair (await ta) (await tb)))))
+
+  ; Retry an operation up to `attempts` times on raised errors (never retries task cancellation).
+  (defn (retry-n T) ((attempts I64) (body (Fn () T))) T
+    (if (< attempts 1)
+        (raise "InvalidArgument: retry-n requires attempts >= 1")
+        (loop ((left attempts))
+          (if (= left 1)
+              (body)
+              (try (body)
+                (catch (_ Any)
+                  (check-cancelled!)
+                  (recur (- left 1)))))))))

@@ -1,0 +1,9 @@
+[package]
+name = "flisp-expand"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flisp-common = { path = "../flisp-common" }
+flisp-syntax = { path = "../flisp-syntax" }
+flisp-ir = { path = "../flisp-ir" }

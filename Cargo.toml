@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/flisp-common",
+    "crates/flisp-syntax",
+    "crates/flisp-ir",
+    "crates/flisp-gc",
+    "crates/flisp-expand",
+    "crates/flisp-types",
+    "crates/flisp-opt",
+    "crates/flisp-runtime",
+    "crates/flisp-codegen",
+    "crates/flisp-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+description = "A statically typed, compiled, Kernel-inspired Lisp with algebraic effects, Sticky-Immix GC, and native/WasmGC backends"
+repository = "https://github.com/levkoldas/flisp"
+readme = "README.md"
+keywords = ["lisp", "compiler", "effects", "wasm", "gc"]
+categories = ["compilers", "development-tools"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,274 @@
+; Flisp Standard Library — Persistent 32-way Bit-Partitioned Trie Vector with Tail Optimization
+; (Bagwell / Hickey PersistentVector: O(1) amortized push/pop, O(log32 N) get/set, structural sharing)
+(module std::pvec
+  (import std::vec (Vec vec-with-capacity vec-push! vec-len vec-get))
+  (export PVec pvec-empty pvec-len pvec-empty? pvec-get pvec-push pvec-pop pvec-set
+          pvec-fold pvec-map pvec-filter pvec-from-vec pvec-to-vec)
+
+  (data (PVNode T)
+    PVEmpty
+    (PVLeaf (FrozenBuffer T))
+    (PVBranch (FrozenBuffer (PVNode T))))
+
+  (record (PVec T)
+    (len USize)
+    (shift U32)
+    (root (PVNode T))
+    (tail (FrozenBuffer T)))
+
+  (defn tail-offset ((len USize)) USize
+    (if (< len 32usize)
+        0usize
+        (shl (shr (- len 1usize) 5u32) 5u32)))
+
+  (defn (pvec-empty T) () (PVec T)
+    (let ((empty-tail (freeze-buffer (the (Buffer T) (make-zeroed-buffer 0usize)))))
+      (make-PVec 0usize 5u32 (the (PVNode T) PVEmpty) empty-tail)))
+
+  (defn (pvec-len T) ((v (PVec T))) USize
+    (PVec-len v))
+
+  (defn (pvec-empty? T) ((v (PVec T))) Bool
+    (= (PVec-len v) 0usize))
+
+  (defn (node-ref-leaf T) ((node (PVNode T)) (shift U32) (idx USize)) (FrozenBuffer T)
+    (loop ((cur node) (lvl shift))
+      (match cur
+        ((PVLeaf arr) arr)
+        ((PVBranch children)
+         (let ((slot (bit-and (shr idx lvl) 31usize)))
+           (recur (frozen-ref children slot) (- lvl 5u32))))
+        (PVEmpty (raise "PVec internal error: empty trie node")))))
+
+  (defn (pvec-get T) ((v (PVec T)) (idx USize)) T
+    (let ((n (PVec-len v)))
+      (if (>= idx n)
+          (raise "PVec index out of bounds")
+          (let ((toff (tail-offset n)))
+            (if (>= idx toff)
+                (frozen-ref (PVec-tail v) (- idx toff))
+                (let ((leaf (node-ref-leaf (PVec-root v) (PVec-shift v) idx)))
+                  (frozen-ref leaf (bit-and idx 31usize))))))))
+
+  (defn (copy-fbuf-append T) ((fb (FrozenBuffer T)) (val T)) (FrozenBuffer T)
+    (let* ((n (frozen-length fb))
+           (buf (the (Buffer T) (make-zeroed-buffer (+ n 1usize)))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (begin
+              (buffer-set! buf i (frozen-ref fb i))
+              (recur (+ i 1usize)))
+            ()))
+      (buffer-set! buf n val)
+      (freeze-buffer buf)))
+
+  (defn (copy-fbuf-set T) ((fb (FrozenBuffer T)) (idx USize) (val T)) (FrozenBuffer T)
+    (let* ((n (frozen-length fb))
+           (buf (the (Buffer T) (make-zeroed-buffer n))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (begin
+              (buffer-set! buf i (frozen-ref fb i))
+              (recur (+ i 1usize)))
+            ()))
+      (buffer-set! buf idx val)
+      (freeze-buffer buf)))
+
+  (defn (copy-fbuf-pop T) ((fb (FrozenBuffer T))) (FrozenBuffer T)
+    (let* ((n (- (frozen-length fb) 1usize))
+           (buf (the (Buffer T) (make-zeroed-buffer n))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (begin
+              (buffer-set! buf i (frozen-ref fb i))
+              (recur (+ i 1usize)))
+            ()))
+      (freeze-buffer buf)))
+
+  (defn (new-path T) ((lvl U32) (leaf (PVNode T))) (PVNode T)
+    (if (= lvl 0u32)
+        leaf
+        (let ((buf (the (Buffer (PVNode T)) (make-zeroed-buffer 1usize))))
+          (buffer-set! buf 0usize (new-path (- lvl 5u32) leaf))
+          (PVBranch (freeze-buffer buf)))))
+
+  (defn (push-tail T) ((lvl U32) (parent (PVNode T)) (tail-node (PVNode T)) (len USize)) (PVNode T)
+    (let ((sub-idx (bit-and (shr (- len 1usize) lvl) 31usize)))
+      (if (= lvl 5u32)
+          (match parent
+            ((PVBranch children)
+             (let ((cn (frozen-length children)))
+               (if (< sub-idx cn)
+                   (PVBranch (copy-fbuf-set children sub-idx tail-node))
+                   (PVBranch (copy-fbuf-append children tail-node)))))
+            (_
+             (let ((buf (the (Buffer (PVNode T)) (make-zeroed-buffer 1usize))))
+               (buffer-set! buf 0usize tail-node)
+               (PVBranch (freeze-buffer buf)))))
+          (match parent
+            ((PVBranch children)
+             (let ((cn (frozen-length children)))
+               (if (< sub-idx cn)
+                   (let ((child (push-tail (- lvl 5u32) (frozen-ref children sub-idx) tail-node len)))
+                     (PVBranch (copy-fbuf-set children sub-idx child)))
+                   (let ((child (new-path (- lvl 5u32) tail-node)))
+                     (PVBranch (copy-fbuf-append children child))))))
+            (_ (new-path lvl tail-node))))))
+
+  (defn (pvec-push T) ((v (PVec T)) (val T)) (PVec T)
+    (let* ((len (PVec-len v))
+           (shift (PVec-shift v))
+           (root (PVec-root v))
+           (tail (PVec-tail v))
+           (tlen (frozen-length tail)))
+      (if (< tlen 32usize)
+          (make-PVec (+ len 1usize) shift root (copy-fbuf-append tail val))
+          (let* ((tail-node (PVLeaf tail))
+                 (single-buf (the (Buffer T) (make-zeroed-buffer 1usize))))
+            (buffer-set! single-buf 0usize val)
+            (let ((new-tail (freeze-buffer single-buf)))
+              (if (= len 32usize)
+                  ; First flush: old tail becomes the first child of the root branch at shift 5
+                  (let ((rbuf (the (Buffer (PVNode T)) (make-zeroed-buffer 1usize))))
+                    (buffer-set! rbuf 0usize tail-node)
+                    (make-PVec (+ len 1usize) 5u32 (PVBranch (freeze-buffer rbuf)) new-tail))
+                  (if (> (shr len 5u32) (shl 1usize shift))
+                      ; Root overflow: grow trie height by 1 level (+5 shift)
+                      (let ((rbuf (the (Buffer (PVNode T)) (make-zeroed-buffer 2usize))))
+                        (buffer-set! rbuf 0usize root)
+                        (buffer-set! rbuf 1usize (new-path shift tail-node))
+                        (make-PVec (+ len 1usize) (+ shift 5u32) (PVBranch (freeze-buffer rbuf)) new-tail))
+                      (let ((new-root (push-tail shift root tail-node len)))
+                        (make-PVec (+ len 1usize) shift new-root new-tail)))))))))
+
+  (defn (do-assoc T) ((lvl U32) (node (PVNode T)) (idx USize) (val T)) (PVNode T)
+    (if (= lvl 0u32)
+        (match node
+          ((PVLeaf arr) (PVLeaf (copy-fbuf-set arr (bit-and idx 31usize) val)))
+          (_ (raise "PVec internal error: expected leaf")))
+        (match node
+          ((PVBranch children)
+           (let* ((slot (bit-and (shr idx lvl) 31usize))
+                  (updated (do-assoc (- lvl 5u32) (frozen-ref children slot) idx val)))
+             (PVBranch (copy-fbuf-set children slot updated))))
+          (_ (raise "PVec internal error: expected branch")))))
+
+  (defn (pvec-set T) ((v (PVec T)) (idx USize) (val T)) (PVec T)
+    (let ((n (PVec-len v)))
+      (if (>= idx n)
+          (raise "PVec index out of bounds")
+          (let ((toff (tail-offset n)))
+            (if (>= idx toff)
+                (make-PVec n (PVec-shift v) (PVec-root v) (copy-fbuf-set (PVec-tail v) (- idx toff) val))
+                (make-PVec n (PVec-shift v) (do-assoc (PVec-shift v) (PVec-root v) idx val) (PVec-tail v)))))))
+
+  (defn (pop-tail T) ((lvl U32) (node (PVNode T)) (new-len USize)) (PVNode T)
+    (let ((sub-idx (bit-and (shr (- new-len 1usize) lvl) 31usize)))
+      (match node
+        ((PVBranch children)
+         (if (> lvl 5u32)
+             (let ((new-child (pop-tail (- lvl 5u32) (frozen-ref children sub-idx) new-len)))
+               (match new-child
+                 (PVEmpty
+                  (if (= sub-idx 0usize)
+                      (the (PVNode T) PVEmpty)
+                      (PVBranch (copy-fbuf-pop children))))
+                 (_ (PVBranch (copy-fbuf-set children sub-idx new-child)))))
+             (if (= sub-idx 0usize)
+                 (the (PVNode T) PVEmpty)
+                 (PVBranch (copy-fbuf-pop children)))))
+        (_ (the (PVNode T) PVEmpty)))))
+
+  (defn (pvec-pop T) ((v (PVec T))) (PVec T)
+    (let ((len (PVec-len v)))
+      (cond
+        ((= len 0usize) (raise "PVec underflow"))
+        ((= len 1usize) (pvec-empty))
+        ((> (- len (tail-offset len)) 1usize)
+         (make-PVec (- len 1usize) (PVec-shift v) (PVec-root v) (copy-fbuf-pop (PVec-tail v))))
+        (else
+         (let* ((new-len (- len 1usize))
+                (shift (PVec-shift v))
+                (root (PVec-root v))
+                (new-tail (node-ref-leaf root shift (- len 2usize)))
+                (trimmed (pop-tail shift root new-len)))
+           (match trimmed
+             (PVEmpty (make-PVec new-len 5u32 (the (PVNode T) PVEmpty) new-tail))
+             ((PVBranch children)
+              (if (and (> shift 5u32) (= (frozen-length children) 1usize))
+                  (make-PVec new-len (- shift 5u32) (frozen-ref children 0usize) new-tail)
+                  (make-PVec new-len shift trimmed new-tail)))
+             (_ (make-PVec new-len shift trimmed new-tail))))))))
+
+  (defn (fold-node T Acc) ((node (PVNode T)) (acc Acc) (f (Fn (Acc T) Acc))) Acc
+    (match node
+      (PVEmpty acc)
+      ((PVLeaf elems)
+       (let ((n (frozen-length elems)))
+         (loop ((i 0usize) (cur acc))
+           (if (< i n)
+               (recur (+ i 1usize) (f cur (frozen-ref elems i)))
+               cur))))
+      ((PVBranch children)
+       (let ((n (frozen-length children)))
+         (loop ((i 0usize) (cur acc))
+           (if (< i n)
+               (recur (+ i 1usize) (fold-node (frozen-ref children i) cur f))
+               cur))))))
+
+  (defn (pvec-fold T Acc) ((v (PVec T)) (init Acc) (f (Fn (Acc T) Acc))) Acc
+    (let* ((after-root (fold-node (PVec-root v) init f))
+           (tail (PVec-tail v))
+           (tlen (frozen-length tail)))
+      (loop ((i 0usize) (acc after-root))
+        (if (< i tlen)
+            (recur (+ i 1usize) (f acc (frozen-ref tail i)))
+            acc))))
+
+  (defn (push-node! T) ((node (PVNode T)) (out (Vec T))) Unit
+    (match node
+      (PVEmpty ())
+      ((PVLeaf elems)
+       (let ((n (frozen-length elems)))
+         (loop ((i 0usize))
+           (if (< i n)
+               (begin
+                 (vec-push! out (frozen-ref elems i))
+                 (recur (+ i 1usize)))
+               ()))))
+      ((PVBranch children)
+       (let ((n (frozen-length children)))
+         (loop ((i 0usize))
+           (if (< i n)
+               (begin
+                 (push-node! (frozen-ref children i) out)
+                 (recur (+ i 1usize)))
+               ()))))))
+
+  (defn (pvec-to-vec T) ((v (PVec T))) (Vec T)
+    (let* ((n (PVec-len v))
+           (out (the (Vec T) (vec-with-capacity n)))
+           (tail (PVec-tail v))
+           (tlen (frozen-length tail)))
+      (push-node! (PVec-root v) out)
+      (loop ((i 0usize))
+        (if (< i tlen)
+            (begin
+              (vec-push! out (frozen-ref tail i))
+              (recur (+ i 1usize)))
+            out))))
+
+  (defn (pvec-map A B) ((v (PVec A)) (f (Fn (A) B))) (PVec B)
+    (pvec-fold v (the (PVec B) (pvec-empty))
+      (fn ((acc (PVec B)) (x A)) (PVec B) (pvec-push acc (f x)))))
+
+  (defn (pvec-filter T) ((v (PVec T)) (pred (Fn (T) Bool))) (PVec T)
+    (pvec-fold v (the (PVec T) (pvec-empty))
+      (fn ((acc (PVec T)) (x T)) (PVec T) (if (pred x) (pvec-push acc x) acc))))
+
+  (defn (pvec-from-vec T) ((v (Vec T))) (PVec T)
+    (let ((n (vec-len v)))
+      (loop ((i 0usize) (acc (the (PVec T) (pvec-empty))))
+        (if (< i n)
+            (recur (+ i 1usize) (pvec-push acc (vec-get v i)))
+            acc)))))

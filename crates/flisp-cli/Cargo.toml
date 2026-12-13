@@ -1,0 +1,24 @@
+[package]
+name = "flisp-cli"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "flisp"
+path = "src/main.rs"
+
+[dependencies]
+flisp-common = { path = "../flisp-common" }
+flisp-syntax = { path = "../flisp-syntax" }
+flisp-ir = { path = "../flisp-ir" }
+flisp-gc = { path = "../flisp-gc" }
+flisp-expand = { path = "../flisp-expand" }
+flisp-types = { path = "../flisp-types" }
+flisp-opt = { path = "../flisp-opt" }
+flisp-runtime = { path = "../flisp-runtime" }
+flisp-codegen = { path = "../flisp-codegen" }

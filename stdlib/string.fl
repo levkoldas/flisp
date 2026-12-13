@@ -1,0 +1,374 @@
+; Flisp Standard Library — UTF-8 text and byte string utilities
+(module std::string
+  (import std::vec)
+  (export string-empty? string-count-byte string-repeat string-join-2
+          string-split string-lines string-replace string-pad-left string-pad-right
+          string-utf8-len string-trim-left string-trim-right string-trim-start string-trim-end
+          string-last-index-of string-to-upper string-to-lower string-reverse string-chars)
+
+  (defn string-empty? ((s String)) Bool
+    (= (string-byte-len s) 0))
+
+  (defn string-count-byte ((s String) (target U8)) USize
+    (let ((n (string-byte-len s)))
+      (loop ((i 0) (cnt 0))
+        (if (< i n)
+            (recur (+ i 1) (if (= (string-byte-at s i) target) (+ cnt 1) cnt))
+            cnt))))
+
+  ; Single-allocation power-of-2 doubling repeat: 1 buffer allocation of n*times bytes, zero intermediate strings!
+  (defn string-repeat ((s String) (times I64)) String
+    (let ((n (string-byte-len s)))
+      (if (or (<= times 0) (= n 0usize))
+          ""
+          (let* ((t (as-usize times))
+                 (_ (if (> t (/ 9223372036854775807usize n))
+                        (raise "OverflowError: string-repeat length overflow")
+                        ()))
+                 (total (* n t))
+                 (out (the (Buffer U8) (make-zeroed-buffer total))))
+            ; Seed first copy of s
+            (loop ((i 0usize))
+              (if (< i n)
+                  (begin (buffer-set! out i (string-byte-at s i)) (recur (+ i 1usize)))
+                  ()))
+            ; Double written prefix until entire buffer is filled
+            (loop ((filled n))
+              (if (< filled total)
+                  (let* ((rem (- total filled))
+                         (chunk (if (< filled rem) filled rem)))
+                    (loop ((j 0usize))
+                      (if (< j chunk)
+                          (begin
+                            (buffer-set! out (+ filled j) (buffer-ref out j))
+                            (recur (+ j 1usize)))
+                          ()))
+                    (recur (+ filled chunk)))
+                  (bytes->string out)))))))
+
+  (defn string-join-2 ((a String) (sep String) (b String)) String
+    (string-concat a (string-concat sep b)))
+
+  ; O(1)-space Crochemore-Perrin Two-Way search starting at offset `from` in `hay`.
+  (defn tw-max-suffix ((needle String) (nn USize) (rev Bool) (out (Buffer USize))) Unit
+    (loop ((ms -1) (j 0) (k 1) (p 1))
+      (if (>= (+ j k) (as-i64 nn))
+          (begin
+            (buffer-set! out 0usize (as-usize (+ ms 1)))
+            (buffer-set! out 1usize (as-usize p)))
+          (let ((a (string-byte-at needle (as-usize (+ j k))))
+                (b (string-byte-at needle (as-usize (+ ms k)))))
+            (if (if rev (> a b) (< a b))
+                (let ((j2 (+ j k)))
+                  (recur ms j2 1 (- j2 ms)))
+                (if (= a b)
+                    (if (!= k p)
+                        (recur ms j (+ k 1) p)
+                        (recur ms (+ j p) 1 p))
+                    (recur j (+ j 1) 1 1)))))))
+
+  (defn tw-find-from ((hay String) (nh USize) (needle String) (nn USize)
+                      (from USize) (ell USize) (per USize) (is-per Bool)) I64
+    (if (> (+ from nn) nh)
+        -1
+        (let ((lim (- nh nn)))
+          (if is-per
+              (loop ((pos from) (mem 0usize))
+                (if (> pos lim) -1
+                    (let* ((i0 (if (> ell mem) ell mem))
+                           (i (loop ((k i0))
+                                (if (and (< k nn) (= (string-byte-at needle k) (string-byte-at hay (+ pos k))))
+                                    (recur (+ k 1usize))
+                                    k))))
+                      (if (< i nn)
+                          (recur (+ pos (+ (- i ell) 1usize)) 0usize)
+                          (let ((ok (loop ((k ell))
+                                      (if (<= k mem) true
+                                          (let ((km (- k 1usize)))
+                                            (if (= (string-byte-at needle km) (string-byte-at hay (+ pos km)))
+                                                (recur km)
+                                                false))))))
+                            (if ok
+                                (as-i64 pos)
+                                (recur (+ pos per) (- nn per))))))))
+              (let ((q (+ (if (> ell (- nn ell)) ell (- nn ell)) 1usize)))
+                (loop ((pos from))
+                  (if (> pos lim) -1
+                      (let ((i (loop ((k ell))
+                                 (if (and (< k nn) (= (string-byte-at needle k) (string-byte-at hay (+ pos k))))
+                                     (recur (+ k 1usize))
+                                     k))))
+                        (if (< i nn)
+                            (recur (+ pos (+ (- i ell) 1usize)))
+                            (let ((ok (loop ((k ell))
+                                        (if (= k 0usize) true
+                                            (let ((km (- k 1usize)))
+                                              (if (= (string-byte-at needle km) (string-byte-at hay (+ pos km)))
+                                                  (recur km)
+                                                  false))))))
+                              (if ok
+                                  (as-i64 pos)
+                                  (recur (+ pos q)))))))))))))
+
+  (defn push-tail! ((out (Vec String)) (s String) (start USize) (end USize)) (Vec String)
+    (vec-push! out (cond ((= start 0) s) ((= start end) "") (else (string-slice s start end))))
+    out)
+
+  (defn split-byte ((out (Vec String)) (s String) (n USize) (b U8)) (Vec String)
+    (loop ((i 0usize) (start 0usize))
+      (cond ((= i n) (push-tail! out s start n))
+            ((= (string-byte-at s i) b)
+             (vec-push! out (string-slice s start i))
+             (recur (+ i 1) (+ i 1)))
+            (else (recur (+ i 1) start)))))
+
+  ; O(n + m) time, O(1) extra space string-split via Crochemore-Perrin Two-Way critical factorization.
+  (defn string-split ((s String) (sep String)) (Vec String)
+    (let ((out (the (Vec String) (vec-new))) (m (string-byte-len sep)) (n (string-byte-len s)))
+      (cond ((or (= m 0) (> m n)) (push-tail! out s 0 n))
+            ((= m 1) (split-byte out s n (string-byte-at sep 0)))
+            (else
+             (let ((o1 (the (Buffer USize) (make-zeroed-buffer 2usize)))
+                   (o2 (the (Buffer USize) (make-zeroed-buffer 2usize))))
+               (tw-max-suffix sep m false o1)
+               (tw-max-suffix sep m true o2)
+               (let* ((l1 (buffer-ref o1 0usize))
+                      (p1 (buffer-ref o1 1usize))
+                      (l2 (buffer-ref o2 0usize))
+                      (p2 (buffer-ref o2 1usize))
+                      (ell (if (>= l1 l2) l1 l2))
+                      (per (if (>= l1 l2) p1 p2))
+                      (is-per (loop ((i 0usize))
+                                (if (= i ell) true
+                                    (if (= (string-byte-at sep i) (string-byte-at sep (+ i per)))
+                                        (recur (+ i 1usize))
+                                        false)))))
+                 (loop ((start 0usize))
+                   (let ((hit (tw-find-from s n sep m start ell per is-per)))
+                     (if (< hit 0)
+                         (push-tail! out s start n)
+                         (let ((h (as-usize hit)))
+                           (vec-push! out (string-slice s start h))
+                           (recur (+ h m))))))))))))
+
+  ; Split lines handling both LF (\n) and CRLF (\r\n), preserving a bare trailing \r at EOF.
+  (defn string-lines ((s String)) (Vec String)
+    (let ((out (the (Vec String) (vec-new)))
+          (n (string-byte-len s)))
+      (loop ((i 0usize) (start 0usize))
+        (cond
+          ((= i n)
+           (push-tail! out s start n))
+          ((= (string-byte-at s i) 10u8)
+           (let ((end (if (and (> i start) (= (string-byte-at s (- i 1usize)) 13u8)) (- i 1usize) i)))
+             (vec-push! out (string-slice s start end))
+             (recur (+ i 1usize) (+ i 1usize))))
+          (else (recur (+ i 1usize) start))))))
+
+  (defn string-replace ((s String) (from String) (to String)) String
+    (let ((parts (string-split s from)))
+      (vec-str-join parts to)))
+
+  ; Find last byte index of `needle` in `hay` via Reverse Boyer-Moore-Horspool, or -1 if absent.
+  (defn string-last-index-of ((hay String) (needle String)) I64
+    (let ((nh (string-byte-len hay))
+          (nn (string-byte-len needle)))
+      (cond
+        ((= nn 0usize) (as-i64 nh))
+        ((> nn nh) -1)
+        ((= nn 1usize)
+         (let ((b0 (string-byte-at needle 0usize)))
+           (loop ((i nh))
+             (if (= i 0usize) -1
+                 (let ((idx (- i 1usize)))
+                   (if (= (string-byte-at hay idx) b0) (as-i64 idx) (recur idx)))))))
+        (else
+         (let ((skip (make-buffer 256usize (as-i64 nn))))
+           ; skip[c] = smallest index j in [1..nn-1] where needle[j] == c, else nn
+           (loop ((j (- nn 1usize)))
+             (if (> j 0usize)
+                 (begin
+                   (buffer-set! skip (as-usize (string-byte-at needle j)) (as-i64 j))
+                   (recur (- j 1usize)))
+                 ()))
+           (loop ((p (as-i64 (- nh nn))))
+             (if (< p 0)
+                 -1
+                 (let* ((pu (as-usize p))
+                        (matched (loop ((j 0usize))
+                                   (if (= j nn) true
+                                       (if (= (string-byte-at hay (+ pu j)) (string-byte-at needle j))
+                                           (recur (+ j 1usize))
+                                           false)))))
+                   (if matched
+                       p
+                       (recur (- p (buffer-ref skip (as-usize (string-byte-at hay pu))))))))))))))
+
+  (defn string-to-upper ((s String)) String
+    (let* ((n (string-byte-len s))
+           (out (the (Buffer U8) (make-zeroed-buffer n))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (let ((b (string-byte-at s i)))
+              (buffer-set! out i (if (and (>= b 97u8) (<= b 122u8)) (- b 32u8) b))
+              (recur (+ i 1usize)))
+            (bytes->string out)))))
+
+  (defn string-to-lower ((s String)) String
+    (let* ((n (string-byte-len s))
+           (out (the (Buffer U8) (make-zeroed-buffer n))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (let ((b (string-byte-at s i)))
+              (buffer-set! out i (if (and (>= b 65u8) (<= b 90u8)) (+ b 32u8) b))
+              (recur (+ i 1usize)))
+            (bytes->string out)))))
+
+  ; UTF-8 codepoint-preserving string reverse (preserves multi-byte scalar sequences intact!).
+  (defn string-reverse ((s String)) String
+    (let* ((n (string-byte-len s))
+           (out (the (Buffer U8) (make-zeroed-buffer n))))
+      (loop ((i 0usize) (dst n))
+        (if (< i n)
+            (let* ((b (string-byte-at s i))
+                   (step (cond ((< b 128u8) 1usize)
+                               ((< b 224u8) 2usize)
+                               ((< b 240u8) 3usize)
+                               (else 4usize)))
+                   (w (if (<= (+ i step) n) step (- n i)))
+                   (base (- dst w)))
+              (loop ((k 0usize))
+                (if (< k w)
+                    (begin (buffer-set! out (+ base k) (string-byte-at s (+ i k))) (recur (+ k 1usize)))
+                    ()))
+              (recur (+ i w) base))
+            (bytes->string out)))))
+
+  ; Decode UTF-8 string into a Vec of Unicode scalar values (Char).
+  (defn string-chars ((s String)) (Vec Char)
+    (let* ((n (string-byte-len s))
+           (out (the (Vec Char) (vec-with-capacity (string-utf8-len s)))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (let ((b0 (string-byte-at s i)))
+              (cond
+                ((< b0 128u8)
+                 (vec-push! out (u32->char (as-u32 b0)))
+                 (recur (+ i 1usize)))
+                ((and (< b0 224u8) (< (+ i 1usize) n))
+                 (let ((cp (bit-or (shl (as-u32 (bit-and b0 31u8)) 6u32)
+                                   (as-u32 (bit-and (string-byte-at s (+ i 1usize)) 63u8)))))
+                   (vec-push! out (u32->char cp))
+                   (recur (+ i 2usize))))
+                ((and (< b0 240u8) (< (+ i 2usize) n))
+                 (let ((cp (bit-or (shl (as-u32 (bit-and b0 15u8)) 12u32)
+                                   (bit-or (shl (as-u32 (bit-and (string-byte-at s (+ i 1usize)) 63u8)) 6u32)
+                                           (as-u32 (bit-and (string-byte-at s (+ i 2usize)) 63u8))))))
+                   (vec-push! out (u32->char cp))
+                   (recur (+ i 3usize))))
+                ((< (+ i 3usize) n)
+                 (let ((cp (bit-or (shl (as-u32 (bit-and b0 7u8)) 18u32)
+                                   (bit-or (shl (as-u32 (bit-and (string-byte-at s (+ i 1usize)) 63u8)) 12u32)
+                                           (bit-or (shl (as-u32 (bit-and (string-byte-at s (+ i 2usize)) 63u8)) 6u32)
+                                                   (as-u32 (bit-and (string-byte-at s (+ i 3usize)) 63u8)))))))
+                   (vec-push! out (u32->char cp))
+                   (recur (+ i 4usize))))
+                (else out)))
+            out))))
+
+  (defn string-utf8-len ((s String)) USize
+    (let ((n (string-byte-len s)))
+      (loop ((i 0usize) (cnt 0usize))
+        (if (< i n)
+            (let ((b (string-byte-at s i)))
+              (recur (+ i 1) (if (= (bit-and b 192u8) 128u8) cnt (+ cnt 1))))
+            cnt))))
+
+  ; Take the first `chars` Unicode scalar values from a UTF-8 string.
+  (defn utf8-take-chars ((s String) (chars USize)) String
+    (let ((n (string-byte-len s)))
+      (loop ((i 0usize) (seen 0usize))
+        (cond
+          ((or (= i n) (= seen chars)) (if (= i n) s (string-slice s 0 i)))
+          (else
+           (let ((b (string-byte-at s i)))
+             (let ((step (cond ((< b 128u8) 1usize)
+                               ((< b 224u8) 2usize)
+                               ((< b 240u8) 3usize)
+                               (else 4usize))))
+               (recur (if (<= (+ i step) n) (+ i step) n) (+ seen 1)))))))))
+
+  (defn build-pad ((pad String) (need USize)) String
+    (let ((plen (string-utf8-len pad)))
+      (if (= plen 0)
+          ""
+          (let* ((q (/ need plen))
+                 (r (% need plen))
+                 (reps (if (= r 0usize) q (+ q 1usize)))
+                 (max-reps (/ (shr (bit-not 0usize) 1u32) (string-byte-len pad))))
+            (if (> reps max-reps)
+                (raise "OverflowError: string-pad length overflow")
+                (let ((full (string-repeat pad (as-i64 reps))))
+                  (if (= r 0usize) full (utf8-take-chars full need))))))))
+
+  (defn string-pad-left ((s String) (width USize) (pad String)) String
+    (let ((len (string-utf8-len s)))
+      (if (or (>= len width) (string-empty? pad))
+          s
+          (string-concat (build-pad pad (- width len)) s))))
+
+  (defn string-pad-right ((s String) (width USize) (pad String)) String
+    (let ((len (string-utf8-len s)))
+      (if (or (>= len width) (string-empty? pad))
+          s
+          (string-concat s (build-pad pad (- width len))))))
+
+  ; Strict Unicode White_Space property (UAX #44; excludes U+FEFF BOM which is not White_Space).
+  (defn unicode-ws-len-at ((s String) (i USize) (n USize)) USize
+    (let ((b0 (string-byte-at s i)))
+      (cond
+        ; ASCII whitespace: space (32), tab (9), LF (10), VT (11), FF (12), CR (13)
+        ((or (= b0 32u8) (and (>= b0 9u8) (<= b0 13u8))) 1usize)
+        ; 2-byte UTF-8: U+0085 NEL (C2 85), U+00A0 NBSP (C2 A0)
+        ((and (= b0 194u8) (< (+ i 1) n))
+         (let ((b1 (string-byte-at s (+ i 1))))
+           (if (or (= b1 133u8) (= b1 160u8)) 2usize 0usize)))
+        ; 3-byte UTF-8: U+1680 (E1 9A 80), U+2000..U+200A / U+2028..U+2029 / U+202F / U+205F (E2 ..),
+        ; U+3000 IDEOGRAPHIC SPACE (E3 80 80)
+        ((< (+ i 2) n)
+         (let ((b1 (string-byte-at s (+ i 1)))
+               (b2 (string-byte-at s (+ i 2))))
+           (cond
+             ((and (= b0 225u8) (and (= b1 154u8) (= b2 128u8))) 3usize)
+             ((and (= b0 226u8) (= b1 128u8)
+                   (or (and (>= b2 128u8) (<= b2 138u8))
+                       (or (= b2 168u8) (or (= b2 169u8) (= b2 175u8))))) 3usize)
+             ((and (= b0 226u8) (and (= b1 129u8) (= b2 159u8))) 3usize)
+             ((and (= b0 227u8) (and (= b1 128u8) (= b2 128u8))) 3usize)
+             (else 0usize))))
+        (else 0usize))))
+
+  (defn string-trim-left ((s String)) String
+    (let ((n (string-byte-len s)))
+      (loop ((i 0usize))
+        (if (< i n)
+            (let ((w (unicode-ws-len-at s i n)))
+              (if (> w 0) (recur (+ i w)) (if (= i 0) s (string-slice s i n))))
+            (if (= i 0) s "")))))
+
+  (defn string-trim-right ((s String)) String
+    (let ((n (string-byte-len s)))
+      (loop ((end n))
+        (if (= end 0)
+            ""
+            (let ((prev (loop ((k (- end 1)))
+                          (if (and (> k 0) (= (bit-and (string-byte-at s k) 192u8) 128u8))
+                              (recur (- k 1))
+                              k))))
+              (let ((w (unicode-ws-len-at s prev end)))
+                (if (= (+ prev w) end)
+                    (recur prev)
+                    (if (= end n) s (string-slice s 0 end)))))))))
+
+  (defn string-trim-start ((s String)) String (string-trim-left s))
+  (defn string-trim-end ((s String)) String (string-trim-right s)))

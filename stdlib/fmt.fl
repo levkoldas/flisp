@@ -1,0 +1,157 @@
+; Flisp Standard Library — Formatting Helpers (O(n) hex, binary, lists, key-value)
+(module std::fmt
+  (import std::vec)
+  (import std::protocol (Display to-string))
+  (export u64->hex i64->hex u64->bin f64->fixed fmt-bigint fmt-kv fmt-vec fmt-template)
+
+  (defn hex-nibble ((n U64)) U8
+    (let ((b (as-u8 n)))
+      (if (< b 10u8) (+ 48u8 b) (+ 87u8 b))))
+
+  (defn u64->hex ((v U64)) String
+    (if (= v 0u64)
+        "0x0"
+        (let* ((digits (loop ((cur v) (cnt 0usize))
+                         (if (> cur 0u64) (recur (shr cur 4u32) (+ cnt 1)) cnt)))
+               (out (the (Buffer U8) (make-zeroed-buffer (+ digits 2usize)))))
+          (buffer-set! out 0usize 48u8) ; '0'
+          (buffer-set! out 1usize 120u8) ; 'x'
+          (loop ((cur v) (pos (+ digits 1usize)))
+            (if (> cur 0u64)
+                (begin
+                  (buffer-set! out pos (hex-nibble (bit-and cur 15u64)))
+                  (recur (shr cur 4u32) (- pos 1)))
+                (bytes->string out))))))
+
+  (defn u64->bin ((v U64)) String
+    (if (= v 0u64)
+        "0b0"
+        (let* ((digits (loop ((cur v) (cnt 0usize))
+                         (if (> cur 0u64) (recur (shr cur 1u32) (+ cnt 1)) cnt)))
+               (out (the (Buffer U8) (make-zeroed-buffer (+ digits 2usize)))))
+          (buffer-set! out 0usize 48u8) ; '0'
+          (buffer-set! out 1usize 98u8) ; 'b'
+          (loop ((cur v) (pos (+ digits 1usize)))
+            (if (> cur 0u64)
+                (begin
+                  (buffer-set! out pos (if (= (bit-and cur 1u64) 0u64) 48u8 49u8))
+                  (recur (shr cur 1u32) (- pos 1)))
+                (bytes->string out))))))
+
+  (defn i64->hex ((v I64)) String
+    (if (< v 0)
+        (let ((mag (if (= v -9223372036854775808) 9223372036854775808u64 (as-u64 (- 0 v)))))
+          (string-concat "-" (u64->hex mag)))
+        (u64->hex (as-u64 v))))
+
+  ; Exact IEEE-754 binary64 fixed-point formatting with round-half-to-even directly from
+  ; binary mantissa/exponent via BigInt (zero double-rounding; preserves -0.0 sign).
+  (defn f64->fixed ((x F64) (digits I64)) String
+    (let* ((bits (bitcast-f64-u64 x))
+           (neg (!= (shr bits 63u32) 0u64))
+           (exp-bits (bit-and (shr bits 52u32) 2047u64))
+           (frac (bit-and bits 4503599627370495u64))
+           (d (cond
+                ((< digits 0) 0)
+                ((> digits 1024) (raise "RangeError: f64->fixed digits exceeds maximum (1024)"))
+                (else digits))))
+      (cond
+        ((= exp-bits 2047u64) (f64->string x))
+        ((and (= exp-bits 0u64) (= frac 0u64))
+         (let* ((out-len (+ (if neg 1 0) (+ 1 (if (> d 0) (+ 1 d) 0))))
+                (out (make-buffer (as-usize out-len) 48u8))
+                (base (if neg 1usize 0usize)))
+           (if neg (buffer-set! out 0usize 45u8) ())
+           (if (> d 0) (buffer-set! out (+ base 1usize) 46u8) ())
+           (bytes->string out)))
+        (else
+         (let* ((m-u64 (if (= exp-bits 0u64) frac (bit-or frac 4503599627370496u64)))
+                (e2 (if (= exp-bits 0u64) -1074 (- (as-i64 exp-bits) 1075)))
+                (m-big (i64->bigint (as-i64 m-u64)))
+                (p5 (big-pow 5n (as-u32 d)))
+                (shift2 (+ e2 d))
+                (q (if (>= shift2 0)
+                       (big* (big* m-big p5) (big-pow 2n (as-u32 shift2)))
+                       (let* ((num (big* m-big p5))
+                              (den (big-pow 2n (as-u32 (- 0 shift2))))
+                              (q0 (big/ num den))
+                              (r (big% num den))
+                              (r2 (big+ r r)))
+                         (cond
+                           ((> r2 den) (big+ q0 1n))
+                           ((and (= r2 den) (!= (big% q0 2n) 0n)) (big+ q0 1n))
+                           (else q0)))))
+                (qstr (bigint->string q))
+                (qlen (as-i64 (string-byte-len qstr)))
+                (sign-prefix (if neg "-" "")))
+           (if (= d 0)
+               (string-concat sign-prefix qstr)
+               (if (<= qlen d)
+                   (let* ((zeros (- d qlen))
+                          (out-len (+ (if neg 1 0) (+ 2 d)))
+                          (out (make-buffer (as-usize out-len) 48u8))
+                          (base (if neg 1usize 0usize)))
+                     (if neg (buffer-set! out 0usize 45u8) ())
+                     (buffer-set! out (+ base 1usize) 46u8)
+                     (loop ((i 0))
+                       (if (< i qlen)
+                           (begin
+                             (buffer-set! out (+ base (as-usize (+ 2 (+ zeros i))))
+                                          (string-byte-at qstr (as-usize i)))
+                             (recur (+ i 1)))
+                           (bytes->string out))))
+                   (let* ((split (as-usize (- qlen d)))
+                          (int-part (string-slice qstr 0usize split))
+                          (frac-part (string-slice qstr split (as-usize qlen))))
+                     (string-concat sign-prefix (string-concat int-part (string-concat "." frac-part)))))))))))
+
+  (defn fmt-template ((tmpl String) (args (Vec String))) String
+    (let ((n (string-byte-len tmpl))
+          (argc (vec-len args))
+          (out (the (Vec String) (vec-new))))
+      (loop ((i 0usize) (chunk 0usize) (arg-idx 0usize))
+        (if (< i n)
+            (let ((b (string-byte-at tmpl i)))
+              (cond
+                ((and (= b 123u8) (< (+ i 1) n) (= (string-byte-at tmpl (+ i 1)) 123u8)) ; '{{'
+                 (if (> i chunk) (vec-push! out (string-slice tmpl chunk i)) ())
+                 (vec-push! out "{")
+                 (recur (+ i 2) (+ i 2) arg-idx))
+                ((and (= b 125u8) (< (+ i 1) n) (= (string-byte-at tmpl (+ i 1)) 125u8)) ; '}}'
+                 (if (> i chunk) (vec-push! out (string-slice tmpl chunk i)) ())
+                 (vec-push! out "}")
+                 (recur (+ i 2) (+ i 2) arg-idx))
+                ((and (= b 123u8) (< (+ i 1) n) (= (string-byte-at tmpl (+ i 1)) 125u8)) ; '{}'
+                 (if (> i chunk) (vec-push! out (string-slice tmpl chunk i)) ())
+                 (if (>= arg-idx argc)
+                     (raise "fmt-template: not enough arguments for placeholder")
+                     (vec-push! out (vec-get args arg-idx)))
+                 (recur (+ i 2) (+ i 2) (+ arg-idx 1)))
+                ((= b 123u8) (raise "fmt-template: unmatched '{' in template"))
+                ((= b 125u8) (raise "fmt-template: unmatched '}' in template"))
+                (else (recur (+ i 1) chunk arg-idx))))
+            (begin
+              (if (> n chunk) (vec-push! out (string-slice tmpl chunk n)) ())
+              (vec-str-join out ""))))))
+
+  (defn fmt-bigint ((n BigInt)) String
+    (bigint->string n))
+
+  (defn fmt-kv ((k String) (v String)) String
+    (string-concat k (string-concat "=" v)))
+
+  (defn (fmt-vec (T Display)) ((v (Vec T))) String
+    (let ((n (vec-len v)))
+      (if (= n 0)
+          "[]"
+          (let ((parts (the (Vec String) (vec-with-capacity (+ (* n 2) 1)))))
+            (vec-push! parts "[")
+            (loop ((i 0))
+              (if (< i n)
+                  (begin
+                    (if (> i 0) (vec-push! parts ", ") ())
+                    (vec-push! parts (to-string (vec-get v i)))
+                    (recur (+ i 1)))
+                  ()))
+            (vec-push! parts "]")
+            (vec-str-join parts ""))))))

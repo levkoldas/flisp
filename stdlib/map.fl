@@ -1,0 +1,401 @@
+; Flisp Standard Library — SwissTable-style SWAR open-addressed hash table
+(module std::map
+  (import std::core (Option None Some Pair make-Pair))
+  (import std::protocol (Eq Hash eq? hash))
+  (import std::vec (Vec vec-with-capacity vec-push!))
+  (export HashMap hash-map-new hash-map-with-capacity hash-map-len
+          hash-map-set! hash-map-has? hash-map-get hash-map-get-opt hash-map-get-or
+          hash-map-update! hash-map-delete! hash-map-clear! hash-map-shrink-to-fit!
+          hash-map-fold hash-map-keys hash-map-values hash-map-entries)
+
+  (deftype HashMap (K V) (HashMapStorage K V))
+
+  ; SwissTable / hashbrown design (8-wide SWAR control groups, 87.5% load factor):
+  ; - Each U64 in `ctrl` packs 8 control bytes (1 byte per slot):
+  ;     0x80 = EMPTY, 0xFE = DELETED (tombstone), 0x00..0x7F = FULL (7-bit H2 tag).
+  ; - Triangular group probing eliminates primary clustering while visiting every group.
+  ; - Rehash-in-place reclaims tombstones when occupancy < 50% instead of growing memory.
+  (record (HashMapStorage K V)
+    (mut ctrl (Buffer U64))
+    (mut keys (Buffer K))
+    (mut vals (Buffer V))
+    (mut len USize)
+    (mut growth-left USize))
+
+  (defn empty-group-word () U64 9259542123273814144u64) ; 0x8080808080808080
+
+  (defn make-empty-ctrl ((groups USize)) (Buffer U64)
+    (let ((buf (the (Buffer U64) (make-zeroed-buffer groups)))
+          (ew (empty-group-word)))
+      (loop ((i 0usize))
+        (if (< i groups)
+            (begin (buffer-set! buf i ew) (recur (+ i 1usize)))
+            buf))))
+
+  (defn max-load-for-cap ((cap USize)) USize
+    ; 7/8 = 87.5% load factor (always >= 1 empty slot per group on average)
+    (- cap (shr cap 3u32)))
+
+  (defn next-pow2-cap ((min-cap USize)) USize
+    (loop ((c 16usize))
+      (if (>= c min-cap)
+          c
+          (let ((doubled (* c 2usize)))
+            (if (<= doubled c)
+                (raise "OverflowError: hash-map capacity overflow")
+                (recur doubled))))))
+
+  (defn (hash-map-with-capacity K V) ((expected USize)) (HashMap K V)
+    (let* ((extra (/ (+ expected 6usize) 7usize))
+           (needed (if (= expected 0usize)
+                       16usize
+                       (let ((sum (+ expected extra)))
+                         (if (or (< (+ expected 6usize) expected) (< sum expected))
+                             (raise "OverflowError: hash-map capacity overflow")
+                             sum))))
+           (cap (next-pow2-cap needed))
+           (groups (shr cap 3u32)))
+      (make-HashMapStorage (make-empty-ctrl groups)
+                           (the (Buffer K) (make-zeroed-buffer cap))
+                           (the (Buffer V) (make-zeroed-buffer cap))
+                           0usize
+                           (max-load-for-cap cap))))
+
+  (defn (hash-map-new K V) () (HashMap K V)
+    (hash-map-with-capacity 0usize))
+
+  (defn (hash-map-len K V) ((m (HashMap K V))) USize
+    (HashMapStorage-len m))
+
+  (defn h2-of ((h U64)) U64
+    (bit-and (shr h 57u32) 127u64))
+
+  ; Exact carry-free SWAR 8-lane byte match: bit (lane*8 + 7) is 1 iff byte lane == tag.
+  (defn swar-match-byte ((w U64) (tag U64)) U64
+    (let* ((x (bit-xor w (* tag 72340172838076673u64)))
+           (lo (bit-and x 9187201950435737471u64))
+           (nz (bit-or (bit-or (+ lo 9187201950435737471u64) x) 9187201950435737471u64)))
+      (bit-not nz)))
+
+  (defn swar-match-empty ((w U64)) U64
+    (swar-match-byte w 128u64))
+
+  ; Both EMPTY (0x80) and DELETED (0xFE) have bit 7 set; FULL (0x00..0x7F) has bit 7 clear.
+  (defn swar-match-vacant ((w U64)) U64
+    (bit-and w 9259542123273814144u64))
+
+  (defn ctrl-byte-at ((w U64) (lane USize)) U64
+    (bit-and (shr w (shl (as-u32 lane) 3u32)) 255u64))
+
+  (defn set-ctrl-byte! ((ctrl (Buffer U64)) (slot USize) (tag U64)) Unit
+    (let* ((g (shr slot 3u32))
+           (sh (shl (as-u32 (bit-and slot 7usize)) 3u32))
+           (w (buffer-ref ctrl g))
+           (cleared (bit-and w (bit-not (shl 255u64 sh)))))
+      (buffer-set! ctrl g (bit-or cleared (shl tag sh)))))
+
+  ; Find slot containing `key`, or return `cap` if absent.
+  (defn (find-slot (K Eq) V) ((m (HashMap K V)) (key K) (h U64)) USize
+    (let* ((ctrl (HashMapStorage-ctrl m))
+           (keys (HashMapStorage-keys m))
+           (groups (buffer-length ctrl))
+           (gmask (- groups 1usize))
+           (cap (shl groups 3u32))
+           (h2 (h2-of h)))
+      (loop ((g (bit-and (as-usize h) gmask)) (step 0usize))
+        (let* ((w (buffer-ref ctrl g))
+               (base (shl g 3u32))
+               (found (loop ((mask (swar-match-byte w h2)))
+                        (if (= mask 0u64)
+                            cap
+                            (let ((slot (+ base (as-usize (shr (ctz mask) 3u32)))))
+                              (if (eq? key (buffer-ref keys slot))
+                                  slot
+                                  (recur (bit-and mask (- mask 1u64)))))))))
+          (if (< found cap)
+              found
+              (if (!= (swar-match-empty w) 0u64)
+                  cap
+                  (let ((next-step (+ step 1usize)))
+                    (recur (bit-and (+ g next-step) gmask) next-step))))))))
+
+  ; Find first empty slot during rehash (table has no tombstones and no duplicates).
+  (defn find-empty-rehash ((ctrl (Buffer U64)) (gmask USize) (h U64)) USize
+    (loop ((g (bit-and (as-usize h) gmask)) (step 0usize))
+      (let* ((w (buffer-ref ctrl g))
+             (em (swar-match-empty w)))
+        (if (!= em 0u64)
+            (+ (shl g 3u32) (as-usize (shr (ctz em) 3u32)))
+            (let ((next-step (+ step 1usize)))
+              (recur (bit-and (+ g next-step) gmask) next-step))))))
+
+  (defn (hash-map-rehash! (K Hash) V) ((m (HashMap K V)) (new-cap USize)) Unit
+    (let* ((old-ctrl (HashMapStorage-ctrl m))
+           (old-keys (HashMapStorage-keys m))
+           (old-vals (HashMapStorage-vals m))
+           (old-groups (buffer-length old-ctrl))
+           (new-groups (shr new-cap 3u32))
+           (gmask (- new-groups 1usize))
+           (new-ctrl (make-empty-ctrl new-groups))
+           (new-keys (the (Buffer K) (make-zeroed-buffer new-cap)))
+           (new-vals (the (Buffer V) (make-zeroed-buffer new-cap))))
+      (loop ((g 0usize))
+        (if (< g old-groups)
+            (let* ((w (buffer-ref old-ctrl g))
+                   (base (shl g 3u32))
+                   ; Full lanes have bit 7 == 0
+                   (full-mask (bit-and (bit-not w) 9259542123273814144u64)))
+              (loop ((fm full-mask))
+                (if (= fm 0u64)
+                    ()
+                    (let* ((lane (as-usize (shr (ctz fm) 3u32)))
+                           (old-slot (+ base lane))
+                           (k (buffer-ref old-keys old-slot))
+                           (v (buffer-ref old-vals old-slot))
+                           (h (hash k))
+                           (dst (find-empty-rehash new-ctrl gmask h)))
+                      (buffer-set! new-keys dst k)
+                      (buffer-set! new-vals dst v)
+                      (set-ctrl-byte! new-ctrl dst (h2-of h))
+                      (recur (bit-and fm (- fm 1u64))))))
+              (recur (+ g 1usize)))
+            ()))
+      (set-HashMapStorage-ctrl! m new-ctrl)
+      (set-HashMapStorage-keys! m new-keys)
+      (set-HashMapStorage-vals! m new-vals)
+      (set-HashMapStorage-growth-left! m (- (max-load-for-cap new-cap) (HashMapStorage-len m)))))
+
+  (defn (ensure-insert-capacity! (K Hash) V) ((m (HashMap K V))) Unit
+    (if (= (HashMapStorage-growth-left m) 0usize)
+        (let* ((cap (buffer-length (HashMapStorage-keys m)))
+               (len (HashMapStorage-len m))
+               ; Rehash in place if tombstones caused exhaustion while load < 50%
+               (target-cap (if (< (* len 2usize) cap) cap (* cap 2usize))))
+          (hash-map-rehash! m target-cap))
+        ()))
+
+  (defn (hash-map-set! (K Eq Hash) V) ((m (HashMap K V)) (key K) (value V)) Unit
+    (let* ((h (hash key))
+           (h2 (h2-of h))
+           (ctrl (HashMapStorage-ctrl m))
+           (keys (HashMapStorage-keys m))
+           (groups (buffer-length ctrl))
+           (gmask (- groups 1usize))
+           (cap (shl groups 3u32)))
+      ; Single-pass lookup tracking first vacant (EMPTY/DELETED) slot for insertion
+      (loop ((g (bit-and (as-usize h) gmask)) (step 0usize) (first-vac cap))
+        (let* ((w (buffer-ref ctrl g))
+               (base (shl g 3u32))
+               (found (loop ((mask (swar-match-byte w h2)))
+                        (if (= mask 0u64)
+                            cap
+                            (let ((slot (+ base (as-usize (shr (ctz mask) 3u32)))))
+                              (if (eq? key (buffer-ref keys slot))
+                                  slot
+                                  (recur (bit-and mask (- mask 1u64)))))))))
+          (if (< found cap)
+              (begin
+                (buffer-set! keys found key)
+                (buffer-set! (HashMapStorage-vals m) found value))
+              (let* ((vac-mask (swar-match-vacant w))
+                     (next-vac (if (and (= first-vac cap) (!= vac-mask 0u64))
+                                   (+ base (as-usize (shr (ctz vac-mask) 3u32)))
+                                   first-vac)))
+                (if (!= (swar-match-empty w) 0u64)
+                    ; Key absent: insert into first vacant slot (rehash first if needed)
+                    (let* ((need-rehash (= (HashMapStorage-growth-left m) 0usize))
+                           (dst (if need-rehash
+                                    (begin
+                                      (ensure-insert-capacity! m)
+                                      (let* ((nc (HashMapStorage-ctrl m))
+                                             (ngm (- (buffer-length nc) 1usize)))
+                                        (find-empty-rehash nc ngm h)))
+                                    next-vac))
+                           (cur-ctrl (HashMapStorage-ctrl m))
+                           (was-empty (= (ctrl-byte-at (buffer-ref cur-ctrl (shr dst 3u32)) (bit-and dst 7usize)) 128u64)))
+                      (buffer-set! (HashMapStorage-keys m) dst key)
+                      (buffer-set! (HashMapStorage-vals m) dst value)
+                      (set-ctrl-byte! cur-ctrl dst h2)
+                      (set-HashMapStorage-len! m (+ (HashMapStorage-len m) 1usize))
+                      (if was-empty
+                          (set-HashMapStorage-growth-left! m (- (HashMapStorage-growth-left m) 1usize))
+                          ()))
+                    (let ((next-step (+ step 1usize)))
+                      (recur (bit-and (+ g next-step) gmask) next-step next-vac)))))))))
+
+  (defn (hash-map-has? (K Eq Hash) V) ((m (HashMap K V)) (key K)) Bool
+    (let ((cap (buffer-length (HashMapStorage-keys m))))
+      (< (find-slot m key (hash key)) cap)))
+
+  (defn (hash-map-get (K Eq Hash) V) ((m (HashMap K V)) (key K)) V
+    (let* ((cap (buffer-length (HashMapStorage-keys m)))
+           (slot (find-slot m key (hash key))))
+      (if (= slot cap)
+          (raise "HashMap missing key")
+          (buffer-ref (HashMapStorage-vals m) slot))))
+
+  (defn (hash-map-get-opt (K Eq Hash) V) ((m (HashMap K V)) (key K)) (Option V)
+    (let* ((cap (buffer-length (HashMapStorage-keys m)))
+           (slot (find-slot m key (hash key))))
+      (if (= slot cap)
+          (the (Option V) None)
+          (Some (buffer-ref (HashMapStorage-vals m) slot)))))
+
+  (defn (hash-map-get-or (K Eq Hash) V) ((m (HashMap K V)) (key K) (default V)) V
+    (let* ((cap (buffer-length (HashMapStorage-keys m)))
+           (slot (find-slot m key (hash key))))
+      (if (= slot cap)
+          default
+          (buffer-ref (HashMapStorage-vals m) slot))))
+
+  (defn (hash-map-update! (K Eq Hash) V) ((m (HashMap K V)) (key K) (default V) (f (Fn (V) V))) V
+    (let* ((cap (buffer-length (HashMapStorage-keys m)))
+           (slot (find-slot m key (hash key))))
+      (if (< slot cap)
+          (let* ((vals (HashMapStorage-vals m))
+                 (next (f (buffer-ref vals slot)))
+                 (cur-vals (HashMapStorage-vals m))
+                 (cur-ctrl (HashMapStorage-ctrl m)))
+            ; Fast-path in-place update when callback `f` did not rehash or delete `key`;
+            ; otherwise fall back to `hash-map-set!` for full reentrancy safety.
+            (if (and (identical? vals cur-vals)
+                     (< (ctrl-byte-at (buffer-ref cur-ctrl (shr slot 3u32)) (bit-and slot 7usize)) 128u64)
+                     (eq? key (buffer-ref (HashMapStorage-keys m) slot)))
+                (buffer-set! cur-vals slot next)
+                (hash-map-set! m key next))
+            next)
+          (let ((next (f default)))
+            (hash-map-set! m key next)
+            next))))
+
+  (defn (hash-map-delete! (K Eq Hash) V) ((m (HashMap K V)) (key K)) Bool
+    (let* ((cap (buffer-length (HashMapStorage-keys m)))
+           (slot (find-slot m key (hash key))))
+      (if (= slot cap)
+          false
+          (let* ((ctrl (HashMapStorage-ctrl m))
+                 (g (shr slot 3u32))
+                 (w (buffer-ref ctrl g)))
+            (buffer-clear! (HashMapStorage-keys m) slot)
+            (buffer-clear! (HashMapStorage-vals m) slot)
+            (if (!= (swar-match-empty w) 0u64)
+                (begin
+                  (set-ctrl-byte! ctrl slot 128u64) ; EMPTY
+                  (set-HashMapStorage-growth-left! m (+ (HashMapStorage-growth-left m) 1usize)))
+                (set-ctrl-byte! ctrl slot 254u64)) ; DELETED tombstone
+            (set-HashMapStorage-len! m (- (HashMapStorage-len m) 1usize))
+            true))))
+
+  (defn (hash-map-clear! K V) ((m (HashMap K V))) Unit
+    (let* ((ctrl (HashMapStorage-ctrl m))
+           (keys (HashMapStorage-keys m))
+           (vals (HashMapStorage-vals m))
+           (groups (buffer-length ctrl))
+           (cap (shl groups 3u32))
+           (ew (empty-group-word)))
+      (loop ((g 0usize))
+        (if (< g groups)
+            (let* ((w (buffer-ref ctrl g))
+                   (base (shl g 3u32))
+                   (full-mask (bit-and (bit-not w) 9259542123273814144u64)))
+              (loop ((fm full-mask))
+                (if (= fm 0u64)
+                    ()
+                    (let ((slot (+ base (as-usize (shr (ctz fm) 3u32)))))
+                      (buffer-clear! keys slot)
+                      (buffer-clear! vals slot)
+                      (recur (bit-and fm (- fm 1u64))))))
+              (buffer-set! ctrl g ew)
+              (recur (+ g 1usize)))
+            ()))
+      (set-HashMapStorage-len! m 0usize)
+      (set-HashMapStorage-growth-left! m (max-load-for-cap cap))))
+
+  (defn (hash-map-shrink-to-fit! (K Hash) V) ((m (HashMap K V))) Unit
+    (let* ((len (HashMapStorage-len m))
+           (needed (if (= len 0usize) 16usize (+ len (/ (+ len 6usize) 7usize))))
+           (target (next-pow2-cap needed))
+           (cap (buffer-length (HashMapStorage-keys m))))
+      (if (< target cap)
+          (hash-map-rehash! m target)
+          ())))
+
+  (defn (hash-map-fold K V Acc) ((m (HashMap K V)) (init Acc) (f (Fn (Acc K V) Acc))) Acc
+    (let* ((ctrl (HashMapStorage-ctrl m))
+           (keys (HashMapStorage-keys m))
+           (vals (HashMapStorage-vals m))
+           (groups (buffer-length ctrl)))
+      (loop ((g 0usize) (acc init))
+        (if (< g groups)
+            (let* ((w (buffer-ref ctrl g))
+                   (base (shl g 3u32))
+                   (full-mask (bit-and (bit-not w) 9259542123273814144u64))
+                   (acc2 (loop ((fm full-mask) (a acc))
+                           (if (= fm 0u64)
+                               a
+                               (let ((slot (+ base (as-usize (shr (ctz fm) 3u32)))))
+                                 (recur (bit-and fm (- fm 1u64))
+                                        (f a (buffer-ref keys slot) (buffer-ref vals slot))))))))
+              (recur (+ g 1usize) acc2))
+            acc))))
+
+  (defn (hash-map-keys K V) ((m (HashMap K V))) (Vec K)
+    (let* ((n (HashMapStorage-len m))
+           (out (the (Vec K) (vec-with-capacity n)))
+           (ctrl (HashMapStorage-ctrl m))
+           (keys (HashMapStorage-keys m))
+           (groups (buffer-length ctrl)))
+      (loop ((g 0usize))
+        (if (< g groups)
+            (let* ((w (buffer-ref ctrl g))
+                   (base (shl g 3u32))
+                   (full-mask (bit-and (bit-not w) 9259542123273814144u64)))
+              (loop ((fm full-mask))
+                (if (= fm 0u64)
+                    ()
+                    (let ((slot (+ base (as-usize (shr (ctz fm) 3u32)))))
+                      (vec-push! out (buffer-ref keys slot))
+                      (recur (bit-and fm (- fm 1u64))))))
+              (recur (+ g 1usize)))
+            out))))
+
+  (defn (hash-map-values K V) ((m (HashMap K V))) (Vec V)
+    (let* ((n (HashMapStorage-len m))
+           (out (the (Vec V) (vec-with-capacity n)))
+           (ctrl (HashMapStorage-ctrl m))
+           (vals (HashMapStorage-vals m))
+           (groups (buffer-length ctrl)))
+      (loop ((g 0usize))
+        (if (< g groups)
+            (let* ((w (buffer-ref ctrl g))
+                   (base (shl g 3u32))
+                   (full-mask (bit-and (bit-not w) 9259542123273814144u64)))
+              (loop ((fm full-mask))
+                (if (= fm 0u64)
+                    ()
+                    (let ((slot (+ base (as-usize (shr (ctz fm) 3u32)))))
+                      (vec-push! out (buffer-ref vals slot))
+                      (recur (bit-and fm (- fm 1u64))))))
+              (recur (+ g 1usize)))
+            out))))
+
+  (defn (hash-map-entries K V) ((m (HashMap K V))) (Vec (Pair K V))
+    (let* ((n (HashMapStorage-len m))
+           (out (the (Vec (Pair K V)) (vec-with-capacity n)))
+           (ctrl (HashMapStorage-ctrl m))
+           (keys (HashMapStorage-keys m))
+           (vals (HashMapStorage-vals m))
+           (groups (buffer-length ctrl)))
+      (loop ((g 0usize))
+        (if (< g groups)
+            (let* ((w (buffer-ref ctrl g))
+                   (base (shl g 3u32))
+                   (full-mask (bit-and (bit-not w) 9259542123273814144u64)))
+              (loop ((fm full-mask))
+                (if (= fm 0u64)
+                    ()
+                    (let ((slot (+ base (as-usize (shr (ctz fm) 3u32)))))
+                      (vec-push! out (make-Pair (buffer-ref keys slot) (buffer-ref vals slot)))
+                      (recur (bit-and fm (- fm 1u64))))))
+              (recur (+ g 1usize)))
+            out)))))

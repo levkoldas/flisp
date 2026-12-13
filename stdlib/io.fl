@@ -1,0 +1,68 @@
+; Flisp Standard Library — High-Level OS I/O, Filesystem, and Logging Utilities
+(module std::io
+  (import std::vec)
+  (import std::string)
+  (export read-lines write-lines ensure-dir! log-info log-error)
+
+  (defn read-lines ((path String)) (Vec String)
+    (string-lines (file-read path)))
+
+  (defn write-lines ((path String) (lines (Vec String))) Unit
+    (file-write path (vec-str-join lines "\n")))
+
+  (defn is-path-sep? ((b U8)) Bool
+    (or (= b 47u8) (= b 92u8)))
+
+  ; Create directory tolerating concurrent TOCTOU creation by another process/thread.
+  (defn create-dir-idempotent! ((p String)) Unit
+    (if (is-dir? p)
+        ()
+        (try (dir-create! p)
+          (catch (e Any)
+            (if (is-dir? p) () (raise e))))))
+
+  ; Compute first splittable index past root prefix:
+  ; - Windows UNC: \\server\share\... -> index past share separator (backslashes only; POSIX //tmp/... is not UNC)
+  ; - Windows drive: C:\... -> 3
+  ; - POSIX / relative: 1
+  (defn path-root-end ((path String) (n USize)) USize
+    (cond
+      ((and (>= n 2usize) (= (string-byte-at path 0usize) 92u8) (= (string-byte-at path 1usize) 92u8))
+       ; Skip past \\server\share
+       (let* ((after-srv (loop ((i 2usize))
+                           (if (and (< i n) (not (is-path-sep? (string-byte-at path i))))
+                               (recur (+ i 1usize))
+                               i)))
+              (share-start (if (< after-srv n) (+ after-srv 1usize) n))
+              (after-share (loop ((i share-start))
+                             (if (and (< i n) (not (is-path-sep? (string-byte-at path i))))
+                                 (recur (+ i 1usize))
+                                 i))))
+         (if (< after-share n) (+ after-share 1usize) n)))
+      ((and (>= n 2usize) (= (string-byte-at path 1usize) 58u8)) 3usize)
+      (else 1usize)))
+
+  (defn ensure-dir! ((path String)) Unit
+    (let ((n (string-byte-len path)))
+      (if (or (= n 0usize) (is-dir? path))
+          ()
+          (begin
+            (let ((start (path-root-end path n)))
+              (loop ((i start))
+                (if (< i n)
+                    (begin
+                      (if (is-path-sep? (string-byte-at path i))
+                          (let ((prefix (string-slice path 0usize i)))
+                            (if (> (string-byte-len prefix) 0usize)
+                                (create-dir-idempotent! prefix)
+                                ()))
+                          ())
+                      (recur (+ i 1usize)))
+                    ())))
+            (create-dir-idempotent! path)))))
+
+  (defn log-info ((msg String)) Unit
+    (println (string-concat "[INFO] " msg)))
+
+  (defn log-error ((msg String)) Unit
+    (eprintln (string-concat "[ERROR] " msg))))
