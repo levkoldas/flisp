@@ -1,0 +1,334 @@
+; Flisp Standard Library — Statically dispatched value protocols
+(module std::protocol
+  (export Eq eq? Hash hash Ord cmp Display to-string)
+
+  (defprotocol (Eq T)
+    (eq? (-> (T T) Bool)))
+
+  ; Equal keys must hash alike, and their equality and hash must stay stable
+  ; while stored in a hash table. See https://srfi.schemers.org/srfi-125/srfi-125.html
+  (defprotocol (Hash T)
+    (hash (-> (T) U64)))
+
+  ; Negative, zero, or positive for less, equal, or greater respectively.
+  (defprotocol (Ord T)
+    (cmp (-> (T T) I64)))
+
+  (defprotocol (Display T)
+    (to-string (-> (T) String)))
+
+  ; Stafford's Mix13 (the SplitMix64 finalizer), to disperse low bucket bits.
+  ; https://prng.di.unimi.it/splitmix64.c
+  (defn mix-u64 ((x U64)) U64
+    (let* ((a (* (bit-xor x (shr x 30u32)) 13787848793156543929u64))
+           (b (* (bit-xor a (shr a 27u32)) 10723151780598845931u64)))
+      (bit-xor b (shr b 31u32))))
+
+  ; Fast 64-bit word-chunked string hash with SplitMix64 (Mix13) avalanche mixing.
+  (defn str-read-u64 ((s String) (off USize)) U64
+    (let* ((b0 (as-u64 (string-byte-at s off)))
+           (b1 (as-u64 (string-byte-at s (+ off 1usize))))
+           (b2 (as-u64 (string-byte-at s (+ off 2usize))))
+           (b3 (as-u64 (string-byte-at s (+ off 3usize))))
+           (b4 (as-u64 (string-byte-at s (+ off 4usize))))
+           (b5 (as-u64 (string-byte-at s (+ off 5usize))))
+           (b6 (as-u64 (string-byte-at s (+ off 6usize))))
+           (b7 (as-u64 (string-byte-at s (+ off 7usize)))))
+      (bit-or (bit-or (bit-or b0 (shl b1 8u32)) (bit-or (shl b2 16u32) (shl b3 24u32)))
+              (bit-or (bit-or (shl b4 32u32) (shl b5 40u32)) (bit-or (shl b6 48u32) (shl b7 56u32))))))
+
+  (defn wy-mix ((a U64) (b U64)) U64
+    (let ((x (bit-xor a b)))
+      (mix-u64 (* (bit-xor x 11562461410679940143u64) 1609587929392839161u64))))
+
+  (defimpl (Eq String)
+    (defn eq? ((a String) (b String)) Bool (string=? a b)))
+  (defimpl (Hash String)
+    (defn hash ((s String)) U64
+      (let* ((n (string-byte-len s))
+             (seed (bit-xor 11400714819323198485u64 (as-u64 n))))
+        (if (= n 0usize)
+            (mix-u64 seed)
+            (let* ((h8 (loop ((i 0usize) (acc seed))
+                         (if (<= (+ i 8usize) n)
+                             (recur (+ i 8usize) (wy-mix acc (str-read-u64 s i)))
+                             (let ((rem (- n i)))
+                               (if (= rem 0usize)
+                                   acc
+                                   (let ((tail (loop ((j 0usize) (v 0u64))
+                                                 (if (< j rem)
+                                                     (recur (+ j 1usize)
+                                                            (bit-or v (shl (as-u64 (string-byte-at s (+ i j))) (as-u32 (* j 8usize)))))
+                                                     v))))
+                                     (wy-mix acc tail))))))))
+              (mix-u64 (bit-xor h8 (as-u64 n))))))))
+  (defimpl (Ord String)
+    (defn cmp ((a String) (b String)) I64
+      (cond ((string<? a b) -1) ((string<? b a) 1) (else 0))))
+  (defimpl (Display String)
+    (defn to-string ((s String)) String s))
+
+  (defimpl (Eq I64)
+    (defn eq? ((a I64) (b I64)) Bool (= a b)))
+  (defimpl (Hash I64)
+    (defn hash ((n I64)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord I64)
+    (defn cmp ((a I64) (b I64)) I64
+      (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display I64)
+    (defn to-string ((n I64)) String (i64->string n)))
+
+  (defimpl (Eq U64)
+    (defn eq? ((a U64) (b U64)) Bool (= a b)))
+  (defimpl (Hash U64)
+    (defn hash ((n U64)) U64 (mix-u64 n)))
+  (defimpl (Ord U64)
+    (defn cmp ((a U64) (b U64)) I64
+      (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display U64)
+    (defn to-string ((n U64)) String (u64->string n)))
+
+  (defimpl (Eq U8)
+    (defn eq? ((a U8) (b U8)) Bool (= a b)))
+  (defimpl (Hash U8)
+    (defn hash ((n U8)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord U8)
+    (defn cmp ((a U8) (b U8)) I64
+      (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display U8)
+    (defn to-string ((n U8)) String (u64->string (as-u64 n))))
+
+  (defimpl (Eq Bool)
+    (defn eq? ((a Bool) (b Bool)) Bool (if a b (not b))))
+  (defimpl (Hash Bool)
+    (defn hash ((b Bool)) U64 (if b 1u64 0u64)))
+  (defimpl (Ord Bool)
+    (defn cmp ((a Bool) (b Bool)) I64
+      (if a (if b 0 1) (if b -1 0))))
+  (defimpl (Display Bool)
+    (defn to-string ((b Bool)) String (bool->string b)))
+
+  (defimpl (Eq Char)
+    (defn eq? ((a Char) (b Char)) Bool (= (char->u32 a) (char->u32 b))))
+  (defimpl (Hash Char)
+    (defn hash ((c Char)) U64 (mix-u64 (as-u64 (char->u32 c)))))
+  (defimpl (Ord Char)
+    (defn cmp ((a Char) (b Char)) I64
+      (let ((x (char->u32 a)) (y (char->u32 b)))
+        (cond ((< x y) -1) ((> x y) 1) (else 0)))))
+  (defimpl (Display Char)
+    (defn to-string ((c Char)) String (char->string c)))
+
+  (defimpl (Eq I8) (defn eq? ((a I8) (b I8)) Bool (= a b)))
+  (defimpl (Hash I8) (defn hash ((n I8)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord I8) (defn cmp ((a I8) (b I8)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display I8) (defn to-string ((n I8)) String (i64->string (as-i64 n))))
+
+  (defimpl (Eq I16) (defn eq? ((a I16) (b I16)) Bool (= a b)))
+  (defimpl (Hash I16) (defn hash ((n I16)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord I16) (defn cmp ((a I16) (b I16)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display I16) (defn to-string ((n I16)) String (i64->string (as-i64 n))))
+
+  (defimpl (Eq I32) (defn eq? ((a I32) (b I32)) Bool (= a b)))
+  (defimpl (Hash I32) (defn hash ((n I32)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord I32) (defn cmp ((a I32) (b I32)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display I32) (defn to-string ((n I32)) String (i64->string (as-i64 n))))
+
+  (defimpl (Eq ISize) (defn eq? ((a ISize) (b ISize)) Bool (= a b)))
+  (defimpl (Hash ISize) (defn hash ((n ISize)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord ISize) (defn cmp ((a ISize) (b ISize)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display ISize) (defn to-string ((n ISize)) String (i64->string (as-i64 n))))
+
+  (defimpl (Eq U16) (defn eq? ((a U16) (b U16)) Bool (= a b)))
+  (defimpl (Hash U16) (defn hash ((n U16)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord U16) (defn cmp ((a U16) (b U16)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display U16) (defn to-string ((n U16)) String (u64->string (as-u64 n))))
+
+  (defimpl (Eq U32) (defn eq? ((a U32) (b U32)) Bool (= a b)))
+  (defimpl (Hash U32) (defn hash ((n U32)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord U32) (defn cmp ((a U32) (b U32)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display U32) (defn to-string ((n U32)) String (u64->string (as-u64 n))))
+
+  (defimpl (Eq USize) (defn eq? ((a USize) (b USize)) Bool (= a b)))
+  (defimpl (Hash USize) (defn hash ((n USize)) U64 (mix-u64 (as-u64 n))))
+  (defimpl (Ord USize) (defn cmp ((a USize) (b USize)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display USize) (defn to-string ((n USize)) String (u64->string (as-u64 n))))
+
+  ; IEEE 754-2019 totalOrder bit key: flips all bits when negative, else flips sign bit.
+  ; Guarantees a strict total order: -NaN < -inf < -finite < -0.0 < +0.0 < +finite < +inf < +NaN.
+  (defn f32-total-key ((x F32)) U32
+    (let ((bits (bitcast-f32-u32 x)))
+      (if (>= bits 2147483648u32)
+          (bit-not bits)
+          (bit-xor bits 2147483648u32))))
+
+  (defn f64-total-key ((x F64)) U64
+    (let ((bits (bitcast-f64-u64 x)))
+      (if (>= bits 9223372036854775808u64)
+          (bit-not bits)
+          (bit-xor bits 9223372036854775808u64))))
+
+  (defimpl (Eq F32) (defn eq? ((a F32) (b F32)) Bool (= a b)))
+  (defimpl (Hash F32)
+    (defn hash ((n F32)) U64
+      ; Canonicalize -0.0f32 and +0.0f32 so equal floats always hash identically.
+      (if (= n 0.0f32) 0u64 (mix-u64 (as-u64 (bitcast-f32-u32 n))))))
+  (defimpl (Ord F32)
+    (defn cmp ((a F32) (b F32)) I64
+      (let ((ka (f32-total-key a)) (kb (f32-total-key b)))
+        (cond ((< ka kb) -1) ((> ka kb) 1) (else 0)))))
+  ; Exact shortest round-trip IEEE-754 binary32 decimal formatting (Burger-Dybvig, 1996).
+  (defn f32-high-ok ((even Bool) (r BigInt) (mp BigInt) (s BigInt)) Bool
+    (let ((sum (big+ r mp)))
+      (if even (>= sum s) (> sum s))))
+
+  (defn f32->string-exact ((x F32)) String
+    (let* ((bits (bitcast-f32-u32 x))
+           (neg (>= bits 2147483648u32))
+           (exp-bits (bit-and (shr bits 23u32) 255u32))
+           (frac (bit-and bits 8388607u32)))
+      (cond
+        ((= exp-bits 255u32)
+         (if (!= frac 0u32) "NaN" (if neg "-inf" "inf")))
+        ((and (= exp-bits 0u32) (= frac 0u32))
+         (if neg "-0" "0"))
+        (else
+         (let* ((f (if (= exp-bits 0u32) frac (bit-or frac 8388608u32)))
+                (e (if (= exp-bits 0u32) -149 (- (as-i64 exp-bits) 150)))
+                (even (= (bit-and f 1u32) 0u32))
+                (boundary (and (= frac 0u32) (> exp-bits 1u32)))
+                (fb (i64->bigint (as-i64 f)))
+                (r0 (if (>= e 0)
+                        (big* fb (big-pow 2n (as-u32 (+ e (if boundary 2 1)))))
+                        (big* fb (if boundary 4n 2n))))
+                (s0 (if (>= e 0)
+                        (if boundary 4n 2n)
+                        (big-pow 2n (as-u32 (+ (- 0 e) (if boundary 2 1))))))
+                (mp0 (if (>= e 0)
+                         (big-pow 2n (as-u32 (+ e (if boundary 1 0))))
+                         (if boundary 2n 1n)))
+                (mm0 (if (>= e 0)
+                         (big-pow 2n (as-u32 e))
+                         1n))
+                (est (/ (* (+ e 23) 30103) 100000))
+                (r1 (if (< est 0) (big* r0 (big-pow 10n (as-u32 (- 0 est)))) r0))
+                (s1 (if (> est 0) (big* s0 (big-pow 10n (as-u32 est))) s0))
+                (mp1 (if (< est 0) (big* mp0 (big-pow 10n (as-u32 (- 0 est)))) mp0))
+                (mm1 (if (< est 0) (big* mm0 (big-pow 10n (as-u32 (- 0 est)))) mm0))
+                (digits (make-buffer 16usize 48u8)))
+           ; Adjust scaling so high-ok(r, mp, s) is false and high-ok(10*r, 10*mp, s) is true
+           (loop ((r r1) (s s1) (mp mp1) (mm mm1) (k est))
+             (cond
+               ((f32-high-ok even r mp s)
+                (recur r (big* s 10n) mp mm (+ k 1)))
+               ((not (f32-high-ok even (big* r 10n) (big* mp 10n) s))
+                (recur (big* r 10n) s (big* mp 10n) (big* mm 10n) (- k 1)))
+               (else
+                ; Generate shortest round-trip digit sequence (at most 9 digits for F32)
+                (let* ((nd (loop ((cr r) (cmp mp) (cmm mm) (idx 0usize))
+                             (let* ((r10 (big* cr 10n))
+                                    (d (bigint->i64 (big/ r10 s)))
+                                    (nr (big% r10 s))
+                                    (nmp (big* cmp 10n))
+                                    (nmm (big* cmm 10n))
+                                    (tc1 (if even (<= nr nmm) (< nr nmm)))
+                                    (tc2 (f32-high-ok even nr nmp s)))
+                               (cond
+                                 ((and (not tc1) (not tc2))
+                                  (buffer-set! digits idx (as-u8 (+ 48 d)))
+                                  (recur nr nmp nmm (+ idx 1usize)))
+                                 ((and tc1 (not tc2))
+                                  (buffer-set! digits idx (as-u8 (+ 48 d)))
+                                  (+ idx 1usize))
+                                 ((and (not tc1) tc2)
+                                  (buffer-set! digits idx (as-u8 (+ 49 d)))
+                                  (+ idx 1usize))
+                                 (else
+                                  (let* ((nr2 (big+ nr nr))
+                                         (final-d (cond
+                                                    ((< nr2 s) d)
+                                                    ((> nr2 s) (+ d 1))
+                                                    ((= (% d 2) 0) d)
+                                                    (else (+ d 1)))))
+                                    (buffer-set! digits idx (as-u8 (+ 48 final-d)))
+                                    (+ idx 1usize)))))))
+                       (nd-i (as-i64 nd))
+                       (sign-str (if neg "-" "")))
+                  (cond
+                    ((and (> k 0) (<= k 10))
+                     (if (<= nd-i k)
+                         (let ((out (make-buffer (as-usize k) 48u8)))
+                           (loop ((i 0usize))
+                             (if (< i nd)
+                                 (begin
+                                   (buffer-set! out i (buffer-ref digits i))
+                                   (recur (+ i 1usize)))
+                                 (string-concat sign-str (bytes->string out)))))
+                         (let ((out (make-buffer (+ nd 1usize) 48u8))
+                               (ku (as-usize k)))
+                           (loop ((i 0usize))
+                             (if (< i ku)
+                                 (begin
+                                   (buffer-set! out i (buffer-ref digits i))
+                                   (recur (+ i 1usize)))
+                                 ()))
+                           (buffer-set! out ku 46u8)
+                           (loop ((i ku))
+                             (if (< i nd)
+                                 (begin
+                                   (buffer-set! out (+ i 1usize) (buffer-ref digits i))
+                                   (recur (+ i 1usize)))
+                                 (string-concat sign-str (bytes->string out)))))))
+                    ((and (<= k 0) (> k -4))
+                     (let* ((zeros (as-usize (- 0 k)))
+                            (out (make-buffer (+ 2usize (+ zeros nd)) 48u8)))
+                       (buffer-set! out 1usize 46u8)
+                       (loop ((i 0usize))
+                         (if (< i nd)
+                             (begin
+                               (buffer-set! out (+ 2usize (+ zeros i)) (buffer-ref digits i))
+                               (recur (+ i 1usize)))
+                             (string-concat sign-str (bytes->string out))))))
+                    (else
+                     (let* ((mant (if (= nd 1usize)
+                                      (let ((b (make-buffer 1usize (buffer-ref digits 0usize))))
+                                        (bytes->string b))
+                                      (let ((b (make-buffer (+ nd 1usize) 48u8)))
+                                        (buffer-set! b 0usize (buffer-ref digits 0usize))
+                                        (buffer-set! b 1usize 46u8)
+                                        (loop ((i 1usize))
+                                          (if (< i nd)
+                                              (begin
+                                                (buffer-set! b (+ i 1usize) (buffer-ref digits i))
+                                                (recur (+ i 1usize)))
+                                              (bytes->string b))))))
+                            (exp-str (i64->string (- k 1))))
+                       (string-concat sign-str (string-concat mant (string-concat "e" exp-str)))))))))))))))
+
+  (defimpl (Display F32) (defn to-string ((n F32)) String (f32->string-exact n)))
+
+  (defimpl (Eq F64) (defn eq? ((a F64) (b F64)) Bool (= a b)))
+  (defimpl (Hash F64)
+    (defn hash ((n F64)) U64
+      ; Canonicalize -0.0 and +0.0 so equal floats always hash identically.
+      (if (= n 0.0) 0u64 (mix-u64 (bitcast-f64-u64 n)))))
+  (defimpl (Ord F64)
+    (defn cmp ((a F64) (b F64)) I64
+      (let ((ka (f64-total-key a)) (kb (f64-total-key b)))
+        (cond ((< ka kb) -1) ((> ka kb) 1) (else 0)))))
+  (defimpl (Display F64) (defn to-string ((n F64)) String (f64->string n)))
+
+  (defimpl (Eq BigInt) (defn eq? ((a BigInt) (b BigInt)) Bool (= a b)))
+  (defimpl (Hash BigInt) (defn hash ((n BigInt)) U64 (bigint-hash n)))
+  (defimpl (Ord BigInt) (defn cmp ((a BigInt) (b BigInt)) I64 (cond ((< a b) -1) ((> a b) 1) (else 0))))
+  (defimpl (Display BigInt) (defn to-string ((n BigInt)) String (bigint->string n)))
+
+  (defimpl (Eq Symbol) (defn eq? ((a Symbol) (b Symbol)) Bool (string=? (symbol->string a) (symbol->string b))))
+  (defimpl (Hash Symbol) (defn hash ((s Symbol)) U64 (hash (symbol->string s))))
+  (defimpl (Ord Symbol) (defn cmp ((a Symbol) (b Symbol)) I64 (cmp (symbol->string a) (symbol->string b))))
+  (defimpl (Display Symbol) (defn to-string ((s Symbol)) String (symbol->string s)))
+
+  (defimpl (Eq Unit) (defn eq? ((a Unit) (b Unit)) Bool true))
+  (defimpl (Hash Unit) (defn hash ((u Unit)) U64 0u64))
+  (defimpl (Ord Unit) (defn cmp ((a Unit) (b Unit)) I64 0))
+  (defimpl (Display Unit) (defn to-string ((u Unit)) String "()")))

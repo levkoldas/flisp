@@ -1,0 +1,6 @@
+/target/
+*.flpkg
+*.fli
+*.fljx
+.DS_Store
+Thumbs.db

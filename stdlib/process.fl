@@ -1,0 +1,35 @@
+; Flisp Standard Library — Process arguments, environment variables, and exit
+(module std::process
+  (import std::core (Option None Some))
+  (import std::vec (Vec vec-new vec-push!))
+  (export cli-argc cli-arg cli-args env-lookup env-get-or env-present? exit-process!)
+
+  (defn cli-argc () USize
+    (args-count))
+
+  (defn cli-arg ((index USize)) String
+    (args-get index))
+
+  (defn cli-args () (Vec String)
+    (let ((n (args-count))
+          (out (the (Vec String) (vec-new))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (begin
+              (vec-push! out (args-get i))
+              (recur (+ i 1)))
+            out))))
+
+  (defn env-lookup ((key String)) (Option String)
+    (if (env-has? key)
+        (Some (env-get key))
+        (the (Option String) None)))
+
+  (defn env-get-or ((key String) (default String)) String
+    (if (env-has? key) (env-get key) default))
+
+  (defn env-present? ((key String)) Bool
+    (env-has? key))
+
+  (defn exit-process! ((code I64)) Never
+    (process-exit! code)))

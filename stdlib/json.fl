@@ -1,0 +1,437 @@
+; Flisp Standard Library — RFC 8259 Recursive-Descent JSON Parser & Serializer
+(module std::json
+  (import std::core (Pair Pair-fst Pair-snd))
+  (import std::vec)
+  (import std::map)
+  (import std::string (string-repeat))
+  (export JsonVal JNull JBool JNum JFloat JStr JArr JObj
+          json-parse json-stringify json-stringify-pretty
+          json-obj-get json-as-str json-as-num json-as-float json-as-bool)
+
+  (data JsonVal
+    JNull
+    (JBool Bool)
+    (JNum I64)
+    (JFloat F64)
+    (JStr String)
+    (JArr (Vec JsonVal))
+    (JObj (HashMap String JsonVal)))
+
+  (record JsonParser
+    (src String)
+    (len USize)
+    (mut pos USize))
+
+  (defn jp-ws! ((p JsonParser)) Unit
+    (let ((s (JsonParser-src p))
+          (n (JsonParser-len p)))
+      (loop ((i (JsonParser-pos p)))
+        (if (< i n)
+            (let ((b (string-byte-at s i)))
+              (if (or (= b 32u8) (or (= b 9u8) (or (= b 10u8) (= b 13u8))))
+                  (recur (+ i 1))
+                  (set-JsonParser-pos! p i)))
+            (set-JsonParser-pos! p i)))))
+
+  (defn jp-peek ((p JsonParser)) U8
+    (let ((i (JsonParser-pos p)))
+      (if (< i (JsonParser-len p))
+          (string-byte-at (JsonParser-src p) i)
+          0u8)))
+
+  (defn hex-digit ((b U8)) I64
+    (cond
+      ((and (>= b 48u8) (<= b 57u8)) (as-i64 (- b 48u8)))
+      ((and (>= b 65u8) (<= b 70u8)) (+ 10 (as-i64 (- b 65u8))))
+      ((and (>= b 97u8) (<= b 102u8)) (+ 10 (as-i64 (- b 97u8))))
+      (else (raise "JSON: invalid hex digit in \\u escape"))))
+
+  (defn jp-parse-hex4 ((s String) (n USize) (pos USize)) U32
+    (if (> (+ pos 4) n)
+        (raise "JSON: truncated \\u escape")
+        (let* ((d0 (hex-digit (string-byte-at s pos)))
+               (d1 (hex-digit (string-byte-at s (+ pos 1))))
+               (d2 (hex-digit (string-byte-at s (+ pos 2))))
+               (d3 (hex-digit (string-byte-at s (+ pos 3)))))
+          (as-u32 (+ (* d0 4096) (+ (* d1 256) (+ (* d2 16) d3)))))))
+
+  (defn jp-parse-str! ((p JsonParser)) String
+    (let ((s (JsonParser-src p))
+          (n (JsonParser-len p))
+          (parts (the (Vec String) (vec-new)))
+          (start (+ (JsonParser-pos p) 1)))
+      (loop ((i start) (chunk-start start))
+        (if (>= i n)
+            (raise "JSON: unterminated string")
+            (let ((b (string-byte-at s i)))
+              (cond
+                ((< b 32u8)
+                 (raise "JSON: unescaped control character in string"))
+                ((= b 34u8) ; '"'
+                 (if (> i chunk-start) (vec-push! parts (string-slice s chunk-start i)) ())
+                 (set-JsonParser-pos! p (+ i 1))
+                 (vec-str-join parts ""))
+                ((= b 92u8) ; '\'
+                 (if (> i chunk-start) (vec-push! parts (string-slice s chunk-start i)) ())
+                 (let ((ni (+ i 1)))
+                   (if (>= ni n)
+                       (raise "JSON: unterminated escape")
+                       (let ((eb (string-byte-at s ni)))
+                         (cond
+                           ((= eb 110u8) (vec-push! parts "\n") (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 116u8) (vec-push! parts "\t") (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 114u8) (vec-push! parts "\r") (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 34u8)  (vec-push! parts "\"") (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 92u8)  (vec-push! parts "\\") (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 47u8)  (vec-push! parts "/")  (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 98u8)  (vec-push! parts (char->string (u32->char 8u32))) (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 102u8) (vec-push! parts (char->string (u32->char 12u32))) (recur (+ ni 1) (+ ni 1)))
+                           ((= eb 117u8)
+                            (let ((cp (jp-parse-hex4 s n (+ ni 1))))
+                              (if (and (>= cp 55296u32) (<= cp 56319u32))
+                                  ; High surrogate: must be followed by \uDC00..\uDFFF low surrogate
+                                  (let ((next-pos (+ ni 5)))
+                                    (if (and (<= (+ next-pos 6) n)
+                                             (= (string-byte-at s next-pos) 92u8)
+                                             (= (string-byte-at s (+ next-pos 1)) 117u8))
+                                        (let ((lo (jp-parse-hex4 s n (+ next-pos 2))))
+                                          (if (and (>= lo 56320u32) (<= lo 57343u32))
+                                              (let ((full (+ 65536u32 (+ (shl (- cp 55296u32) 10u32) (- lo 56320u32)))))
+                                                (vec-push! parts (char->string (u32->char full)))
+                                                (recur (+ next-pos 6) (+ next-pos 6)))
+                                              (raise "JSON: invalid low surrogate in \\u escape")))
+                                        (raise "JSON: lone high surrogate in \\u escape")))
+                                  (if (and (>= cp 56320u32) (<= cp 57343u32))
+                                      (raise "JSON: lone low surrogate in \\u escape")
+                                      (begin
+                                        (vec-push! parts (char->string (u32->char cp)))
+                                        (recur (+ ni 5) (+ ni 5)))))))
+                           (else (raise "JSON: invalid escape sequence")))))))
+                (else
+                 (recur (+ i 1) chunk-start))))))))
+
+  (defn jp-expect-lit! ((p JsonParser) (lit String)) Unit
+    (let ((s (JsonParser-src p))
+          (n (JsonParser-len p))
+          (pos (JsonParser-pos p))
+          (m (string-byte-len lit)))
+      (if (and (<= (+ pos m) n)
+               (loop ((i 0usize))
+                 (if (= i m)
+                     true
+                     (if (= (string-byte-at s (+ pos i)) (string-byte-at lit i))
+                         (recur (+ i 1usize))
+                         false))))
+          (set-JsonParser-pos! p (+ pos m))
+          (raise "JSON: unexpected literal"))))
+
+  (defn is-digit ((b U8)) Bool
+    (and (>= b 48u8) (<= b 57u8)))
+
+  (defn jp-parse-num! ((p JsonParser)) JsonVal
+    (let* ((s (JsonParser-src p))
+           (n (JsonParser-len p))
+           (start (JsonParser-pos p))
+           (i0 (if (and (< start n) (= (string-byte-at s start) 45u8)) (+ start 1) start)))
+      (if (or (>= i0 n) (not (is-digit (string-byte-at s i0))))
+          (raise "JSON: invalid number")
+          ())
+      ; RFC 8259 §6: no leading zeros on multi-digit integers
+      (let* ((i1 (if (= (string-byte-at s i0) 48u8)
+                     (let ((after0 (+ i0 1)))
+                       (if (and (< after0 n) (is-digit (string-byte-at s after0)))
+                           (raise "JSON: leading zero in number")
+                           after0))
+                     (loop ((k (+ i0 1)))
+                       (if (and (< k n) (is-digit (string-byte-at s k)))
+                           (recur (+ k 1))
+                           k))))
+             (has-frac (and (< i1 n) (= (string-byte-at s i1) 46u8)))
+             (i2 (if has-frac
+                     (let ((fstart (+ i1 1)))
+                       (if (or (>= fstart n) (not (is-digit (string-byte-at s fstart))))
+                           (raise "JSON: missing digits after decimal point")
+                           (loop ((k (+ fstart 1)))
+                             (if (and (< k n) (is-digit (string-byte-at s k)))
+                                 (recur (+ k 1))
+                                 k))))
+                     i1))
+             (has-exp (and (< i2 n) (or (= (string-byte-at s i2) 101u8) (= (string-byte-at s i2) 69u8))))
+             (i3 (if has-exp
+                     (let* ((e0 (+ i2 1))
+                            (e1 (if (and (< e0 n) (or (= (string-byte-at s e0) 43u8) (= (string-byte-at s e0) 45u8)))
+                                    (+ e0 1)
+                                    e0)))
+                       (if (or (>= e1 n) (not (is-digit (string-byte-at s e1))))
+                           (raise "JSON: missing exponent digits")
+                           (loop ((k (+ e1 1)))
+                             (if (and (< k n) (is-digit (string-byte-at s k)))
+                                 (recur (+ k 1))
+                                 k))))
+                     i2)))
+        (set-JsonParser-pos! p i3)
+        (let ((tok (string-slice s start i3)))
+          (if (or has-frac has-exp)
+              (let ((f (string->f64 tok)))
+                (if (= (- f f) 0.0)
+                    (JFloat f)
+                    (raise "JSON: non-finite float overflow in number")))
+              (try (JNum (string->i64 tok))
+                (catch (_ Any)
+                  (let ((f (string->f64 tok)))
+                    (if (= (- f f) 0.0)
+                        (JFloat f)
+                        (raise "JSON: non-finite float overflow in number"))))))))))
+
+  (defn jp-parse-val! ((p JsonParser) (depth I64)) JsonVal
+    (if (> depth 128)
+        (raise "JSON: maximum nesting depth (128) exceeded")
+        ())
+    (jp-ws! p)
+    (let ((b (jp-peek p)))
+      (cond
+        ((= b 34u8) (JStr (jp-parse-str! p))) ; '"'
+        ((= b 110u8) (jp-expect-lit! p "null") JNull)
+        ((= b 116u8) (jp-expect-lit! p "true") (JBool true))
+        ((= b 102u8) (jp-expect-lit! p "false") (JBool false))
+        ((= b 91u8) ; '[' -> array
+         (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+         (let ((arr (the (Vec JsonVal) (vec-new))))
+           (jp-ws! p)
+           (if (= (jp-peek p) 93u8)
+               (begin
+                 (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+                 (JArr arr))
+               (loop ()
+                 (let ((v (jp-parse-val! p (+ depth 1))))
+                   (vec-push! arr v)
+                   (jp-ws! p)
+                   (let ((nb (jp-peek p)))
+                     (cond
+                       ((= nb 44u8) ; ','
+                        (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+                        (recur))
+                       ((= nb 93u8) ; ']'
+                        (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+                        (JArr arr))
+                       (else (raise "JSON: expected ',' or ']'")))))))))
+        ((= b 123u8) ; '{' -> object
+         (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+         (let ((obj (the (HashMap String JsonVal) (hash-map-new))))
+           (jp-ws! p)
+           (if (= (jp-peek p) 125u8)
+               (begin
+                 (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+                 (JObj obj))
+               (loop ()
+                 (jp-ws! p)
+                 (if (!= (jp-peek p) 34u8) (raise "JSON: expected object key string") ())
+                 (let ((key (jp-parse-str! p)))
+                   (jp-ws! p)
+                   (if (!= (jp-peek p) 58u8) ; ':'
+                       (raise "JSON: expected ':' after key")
+                       ())
+                   (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+                   (let ((v (jp-parse-val! p (+ depth 1))))
+                     (hash-map-set! obj key v)
+                     (jp-ws! p)
+                     (let ((nb (jp-peek p)))
+                       (cond
+                         ((= nb 44u8)
+                          (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+                          (recur))
+                         ((= nb 125u8)
+                          (set-JsonParser-pos! p (+ (JsonParser-pos p) 1))
+                          (JObj obj))
+                         (else (raise "JSON: expected ',' or '}'"))))))))))
+        (else (jp-parse-num! p)))))
+
+  (defn json-parse ((text String)) JsonVal
+    (let* ((p (make-JsonParser text (string-byte-len text) 0))
+           (val (jp-parse-val! p 0)))
+      (jp-ws! p)
+      (if (< (JsonParser-pos p) (JsonParser-len p))
+          (raise "JSON: unexpected trailing tokens")
+          val)))
+
+  (defn hex-nibble-byte ((n U8)) U8
+    (if (< n 10u8) (+ 48u8 n) (+ 87u8 n)))
+
+  (defn escape-ctrl ((b U8)) String
+    (let ((buf (the (Buffer U8) (make-zeroed-buffer 6usize))))
+      (buffer-set! buf 0usize 92u8) ; '\'
+      (buffer-set! buf 1usize 117u8) ; 'u'
+      (buffer-set! buf 2usize 48u8) ; '0'
+      (buffer-set! buf 3usize 48u8) ; '0'
+      (buffer-set! buf 4usize (hex-nibble-byte (shr b 4u32)))
+      (buffer-set! buf 5usize (hex-nibble-byte (bit-and b 15u8)))
+      (bytes->string buf)))
+
+  (defn json-write-escaped! ((out (Vec String)) (s String)) Unit
+    (vec-push! out "\"")
+    (let ((n (string-byte-len s)))
+      (loop ((i 0usize) (chunk-start 0usize))
+        (if (< i n)
+            (let ((b (string-byte-at s i)))
+              (cond
+                ((= b 34u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out "\\\"")
+                 (recur (+ i 1) (+ i 1)))
+                ((= b 92u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out "\\\\")
+                 (recur (+ i 1) (+ i 1)))
+                ((= b 8u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out "\\b")
+                 (recur (+ i 1) (+ i 1)))
+                ((= b 12u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out "\\f")
+                 (recur (+ i 1) (+ i 1)))
+                ((= b 10u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out "\\n")
+                 (recur (+ i 1) (+ i 1)))
+                ((= b 13u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out "\\r")
+                 (recur (+ i 1) (+ i 1)))
+                ((= b 9u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out "\\t")
+                 (recur (+ i 1) (+ i 1)))
+                ((< b 32u8)
+                 (if (> i chunk-start) (vec-push! out (string-slice s chunk-start i)) ())
+                 (vec-push! out (escape-ctrl b))
+                 (recur (+ i 1) (+ i 1)))
+                (else (recur (+ i 1) chunk-start))))
+            (if (> n chunk-start) (vec-push! out (string-slice s chunk-start n)) ()))))
+    (vec-push! out "\""))
+
+  (defn json-write-val! ((out (Vec String)) (val JsonVal) (depth I64)) Unit
+    (if (> depth 128)
+        (raise "JSON: maximum serialization nesting depth (128) exceeded")
+        (match val
+          (JNull (vec-push! out "null"))
+          ((JBool b) (vec-push! out (if b "true" "false")))
+          ((JNum n) (vec-push! out (i64->string n)))
+          ((JFloat f)
+           (if (= (- f f) 0.0)
+               (vec-push! out (f64->string f))
+               (raise "JSON: cannot serialize non-finite float (NaN or Infinity)")))
+          ((JStr s) (json-write-escaped! out s))
+          ((JArr arr)
+           (vec-push! out "[")
+           (let ((n (vec-len arr)))
+             (loop ((i 0usize))
+               (if (< i n)
+                   (begin
+                     (if (> i 0) (vec-push! out ",") ())
+                     (json-write-val! out (vec-get arr i) (+ depth 1))
+                     (recur (+ i 1)))
+                   ())))
+           (vec-push! out "]"))
+          ((JObj obj)
+           (vec-push! out "{")
+           (let* ((entries (hash-map-entries obj))
+                  (n (vec-len entries)))
+             (loop ((i 0usize))
+               (if (< i n)
+                   (let ((pair (vec-get entries i)))
+                     (if (> i 0) (vec-push! out ",") ())
+                     (json-write-escaped! out (Pair-fst pair))
+                     (vec-push! out ":")
+                     (json-write-val! out (Pair-snd pair) (+ depth 1))
+                     (recur (+ i 1)))
+                   ())))
+           (vec-push! out "}")))))
+
+  (defn json-write-pretty! ((out (Vec String)) (val JsonVal) (indent USize) (depth I64)) Unit
+    (if (> depth 128)
+        (raise "JSON: maximum serialization nesting depth (128) exceeded")
+        (match val
+          (JNull (vec-push! out "null"))
+          ((JBool b) (vec-push! out (if b "true" "false")))
+          ((JNum n) (vec-push! out (i64->string n)))
+          ((JFloat f)
+           (if (= (- f f) 0.0)
+               (vec-push! out (f64->string f))
+               (raise "JSON: cannot serialize non-finite float (NaN or Infinity)")))
+          ((JStr s) (json-write-escaped! out s))
+          ((JArr arr)
+           (let ((n (vec-len arr)))
+             (if (= n 0usize)
+                 (vec-push! out "[]")
+                 (let ((pad-inner (string-repeat " " (* (+ depth 1) (as-i64 indent))))
+                       (pad-outer (string-repeat " " (* depth (as-i64 indent)))))
+                   (vec-push! out "[\n")
+                   (loop ((i 0usize))
+                     (if (< i n)
+                         (begin
+                           (if (> i 0usize) (vec-push! out ",\n") ())
+                           (vec-push! out pad-inner)
+                           (json-write-pretty! out (vec-get arr i) indent (+ depth 1))
+                           (recur (+ i 1usize)))
+                         ()))
+                   (vec-push! out "\n")
+                   (vec-push! out pad-outer)
+                   (vec-push! out "]")))))
+          ((JObj obj)
+           (let* ((entries (hash-map-entries obj))
+                  (n (vec-len entries)))
+             (if (= n 0usize)
+                 (vec-push! out "{}")
+                 (let ((pad-inner (string-repeat " " (* (+ depth 1) (as-i64 indent))))
+                       (pad-outer (string-repeat " " (* depth (as-i64 indent)))))
+                   (vec-push! out "{\n")
+                   (loop ((i 0usize))
+                     (if (< i n)
+                         (let ((pair (vec-get entries i)))
+                           (if (> i 0usize) (vec-push! out ",\n") ())
+                           (vec-push! out pad-inner)
+                           (json-write-escaped! out (Pair-fst pair))
+                           (vec-push! out ": ")
+                           (json-write-pretty! out (Pair-snd pair) indent (+ depth 1))
+                           (recur (+ i 1usize)))
+                         ()))
+                   (vec-push! out "\n")
+                   (vec-push! out pad-outer)
+                   (vec-push! out "}"))))))))
+
+  (defn json-stringify ((val JsonVal)) String
+    (let ((out (the (Vec String) (vec-new))))
+      (json-write-val! out val 0)
+      (vec-str-join out "")))
+
+  (defn json-stringify-pretty ((val JsonVal) (indent USize)) String
+    (let ((out (the (Vec String) (vec-new))))
+      (json-write-pretty! out val indent 0)
+      (vec-str-join out "")))
+
+  (defn json-obj-get ((val JsonVal) (key String)) JsonVal
+    (match val
+      ((JObj obj) (hash-map-get obj key))
+      (_ (raise "JSON: expected object"))))
+
+  (defn json-as-str ((val JsonVal)) String
+    (match val
+      ((JStr s) s)
+      (_ (raise "JSON: expected string"))))
+
+  (defn json-as-num ((val JsonVal)) I64
+    (match val
+      ((JNum n) n)
+      (_ (raise "JSON: expected integer number"))))
+
+  (defn json-as-float ((val JsonVal)) F64
+    (match val
+      ((JFloat f) f)
+      ((JNum n) (int->float n))
+      (_ (raise "JSON: expected number"))))
+
+  (defn json-as-bool ((val JsonVal)) Bool
+    (match val
+      ((JBool b) b)
+      (_ (raise "JSON: expected bool")))))

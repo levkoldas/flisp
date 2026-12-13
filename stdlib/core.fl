@@ -1,0 +1,238 @@
+; Flisp Standard Library — Core language abstractions, ADTs, macros, and operatives
+(module std::core
+  (export Option None Some Result Ok Err List Nil Cons Pair make-Pair Pair-fst Pair-snd
+          Iter make-Iter iter-next! iter-from-list iter-range iter-map iter-filter iter-take
+          iter-zip iter-enumerate iter-any? iter-all? iter-find iter-fold iter-collect-list
+          when-not with-temp-cell
+          list-len list-sum-i64 list-map list-filter list-fold list-reverse list-append
+          option-unwrap-or option-map option-and-then option-is-some? option-is-none?
+          result-map result-and-then result-unwrap-or result-is-ok? result-is-err?)
+
+  (data (Option T)
+    None
+    (Some T))
+
+  (data (Result T E)
+    (Ok T)
+    (Err E))
+
+  (data (List T)
+    Nil
+    (Cons T (List T)))
+
+  (record (Pair A B)
+    (fst A)
+    (snd B))
+
+  ; Hygienic library macros
+  (defmacro when-not (test . body)
+    (quasisyntax
+      (if (unsyntax test)
+          ()
+          (begin (unsyntax-splicing body) ()))))
+
+  (defmacro with-temp-cell (name init body)
+    (quasisyntax
+      (let (((unsyntax name) (cell (unsyntax init))))
+        (unsyntax body))))
+
+  (defn (list-len T) ((xs (List T))) I64
+    (loop ((cur xs) (acc 0))
+      (match cur
+        (Nil acc)
+        ((Cons _ tail) (recur tail (+ acc 1))))))
+
+  (defn list-sum-i64 ((xs (List I64))) I64
+    (loop ((cur xs) (acc 0))
+      (match cur
+        (Nil acc)
+        ((Cons h tail) (recur tail (+ acc h))))))
+
+  (defn (list-reverse T) ((xs (List T))) (List T)
+    (loop ((cur xs) (acc (the (List T) Nil)))
+      (match cur
+        (Nil acc)
+        ((Cons h tail) (recur tail (Cons h acc))))))
+
+  (defn (list-map A B) ((xs (List A)) (f (Fn (A) B))) (List B)
+    (list-reverse
+      (loop ((cur xs) (acc (the (List B) Nil)))
+        (match cur
+          (Nil acc)
+          ((Cons h tail) (recur tail (Cons (f h) acc)))))))
+
+  (defn (list-filter T) ((xs (List T)) (pred (Fn (T) Bool))) (List T)
+    (list-reverse
+      (loop ((cur xs) (acc (the (List T) Nil)))
+        (match cur
+          (Nil acc)
+          ((Cons h tail)
+           (recur tail (if (pred h) (Cons h acc) acc)))))))
+
+  (defn (list-fold T Acc) ((xs (List T)) (init Acc) (f (Fn (Acc T) Acc))) Acc
+    (loop ((cur xs) (acc init))
+      (match cur
+        (Nil acc)
+        ((Cons h tail) (recur tail (f acc h))))))
+
+  (defn (list-append T) ((xs (List T)) (ys (List T))) (List T)
+    (loop ((cur (list-reverse xs)) (acc ys))
+      (match cur
+        (Nil acc)
+        ((Cons h tail) (recur tail (Cons h acc))))))
+
+  (defn (option-unwrap-or T) ((opt (Option T)) (default T)) T
+    (match opt
+      (None default)
+      ((Some v) v)))
+
+  (defn (option-map A B) ((opt (Option A)) (f (Fn (A) B))) (Option B)
+    (match opt
+      (None None)
+      ((Some v) (Some (f v)))))
+
+  (defn (option-and-then A B) ((opt (Option A)) (f (Fn (A) (Option B)))) (Option B)
+    (match opt
+      (None (the (Option B) None))
+      ((Some v) (f v))))
+
+  (defn (option-is-some? T) ((opt (Option T))) Bool
+    (match opt
+      (None false)
+      ((Some _) true)))
+
+  (defn (option-is-none? T) ((opt (Option T))) Bool
+    (match opt
+      (None true)
+      ((Some _) false)))
+
+  (defn (result-map A B E) ((res (Result A E)) (f (Fn (A) B))) (Result B E)
+    (match res
+      ((Ok v) (Ok (f v)))
+      ((Err e) (Err e))))
+
+  (defn (result-and-then A B E) ((res (Result A E)) (f (Fn (A) (Result B E)))) (Result B E)
+    (match res
+      ((Ok v) (f v))
+      ((Err e) (Err e))))
+
+  (defn (result-unwrap-or T E) ((res (Result T E)) (default T)) T
+    (match res
+      ((Ok v) v)
+      ((Err _) default)))
+
+  (defn (result-is-ok? T E) ((res (Result T E))) Bool
+    (match res
+      ((Ok _) true)
+      ((Err _) false)))
+
+  (defn (result-is-err? T E) ((res (Result T E))) Bool
+    (match res
+      ((Ok _) false)
+      ((Err _) true)))
+
+  ; Lazy pull-based iterators
+  (record (Iter T)
+    (next (Fn () (Option T))))
+
+  (defn (iter-next! T) ((it (Iter T))) (Option T)
+    ((Iter-next it)))
+
+  (defn (iter-from-list T) ((xs (List T))) (Iter T)
+    (let ((cur (cell xs)))
+      (make-Iter
+        (fn () (Option T)
+          (match (cell-get cur)
+            (Nil (the (Option T) None))
+            ((Cons h tail)
+             (cell-set! cur tail)
+             (Some h)))))))
+
+  (defn iter-range ((start I64) (end I64)) (Iter I64)
+    (let ((cur (cell start)))
+      (make-Iter
+        (fn () (Option I64)
+          (let ((v (cell-get cur)))
+            (if (< v end)
+                (begin
+                  (cell-set! cur (+ v 1))
+                  (Some v))
+                (the (Option I64) None)))))))
+
+  (defn (iter-map A B) ((it (Iter A)) (f (Fn (A) B))) (Iter B)
+    (make-Iter
+      (fn () (Option B)
+        (match (iter-next! it)
+          (None (the (Option B) None))
+          ((Some v) (Some (f v)))))))
+
+  (defn (iter-filter T) ((it (Iter T)) (pred (Fn (T) Bool))) (Iter T)
+    (make-Iter
+      (fn () (Option T)
+        (loop ()
+          (match (iter-next! it)
+            (None (the (Option T) None))
+            ((Some v) (if (pred v) (Some v) (recur))))))))
+
+  (defn (iter-take T) ((it (Iter T)) (limit I64)) (Iter T)
+    (let ((rem (cell limit)))
+      (make-Iter
+        (fn () (Option T)
+          (let ((r (cell-get rem)))
+            (if (<= r 0)
+                (the (Option T) None)
+                (begin
+                  (cell-set! rem (- r 1))
+                  (iter-next! it))))))))
+
+  (defn (iter-zip A B) ((a (Iter A)) (b (Iter B))) (Iter (Pair A B))
+    (make-Iter
+      (fn () (Option (Pair A B))
+        (match (iter-next! a)
+          (None (the (Option (Pair A B)) None))
+          ((Some va)
+           (match (iter-next! b)
+             (None (the (Option (Pair A B)) None))
+             ((Some vb) (Some (make-Pair va vb)))))))))
+
+  (defn (iter-enumerate T) ((it (Iter T))) (Iter (Pair USize T))
+    (let ((idx (cell 0usize)))
+      (make-Iter
+        (fn () (Option (Pair USize T))
+          (match (iter-next! it)
+            (None (the (Option (Pair USize T)) None))
+            ((Some v)
+             (let ((i (cell-get idx)))
+               (cell-set! idx (+ i 1usize))
+               (Some (make-Pair i v)))))))))
+
+  (defn (iter-any? T) ((it (Iter T)) (pred (Fn (T) Bool))) Bool
+    (loop ()
+      (match (iter-next! it)
+        (None false)
+        ((Some v) (if (pred v) true (recur))))))
+
+  (defn (iter-all? T) ((it (Iter T)) (pred (Fn (T) Bool))) Bool
+    (loop ()
+      (match (iter-next! it)
+        (None true)
+        ((Some v) (if (pred v) (recur) false)))))
+
+  (defn (iter-find T) ((it (Iter T)) (pred (Fn (T) Bool))) (Option T)
+    (loop ()
+      (match (iter-next! it)
+        (None (the (Option T) None))
+        ((Some v) (if (pred v) (Some v) (recur))))))
+
+  (defn (iter-fold T Acc) ((it (Iter T)) (init Acc) (f (Fn (Acc T) Acc))) Acc
+    (loop ((acc init))
+      (match (iter-next! it)
+        (None acc)
+        ((Some v) (recur (f acc v))))))
+
+  (defn (iter-collect-list T) ((it (Iter T))) (List T)
+    (list-reverse
+      (loop ((acc (the (List T) Nil)))
+        (match (iter-next! it)
+          (None acc)
+          ((Some v) (recur (Cons v acc))))))))

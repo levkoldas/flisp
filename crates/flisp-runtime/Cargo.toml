@@ -1,0 +1,14 @@
+[package]
+name = "flisp-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flisp-common = { path = "../flisp-common" }
+flisp-syntax = { path = "../flisp-syntax" }
+flisp-ir = { path = "../flisp-ir" }
+flisp-gc = { path = "../flisp-gc" }
+flisp-expand = { path = "../flisp-expand" }
+flisp-types = { path = "../flisp-types" }
+flisp-opt = { path = "../flisp-opt" }
+flisp-codegen = { path = "../flisp-codegen" }

@@ -1,0 +1,387 @@
+; Flisp Standard Library — Persistent CHAMP Hash-Array Mapped Prefix-Tree Map & Set
+; (Steindorfer & Vinju, OOPSLA 2015: dual 32-bit bitmaps, dense frozen arrays, canonical compression)
+(module std::pmap
+  (import std::core (Option None Some Pair make-Pair))
+  (import std::protocol (Eq Hash eq? hash))
+  (import std::vec (Vec vec-with-capacity vec-push!))
+  (export PMap pmap-empty pmap-len pmap-empty? pmap-get pmap-has? pmap-set pmap-delete
+          pmap-keys pmap-values pmap-entries pmap-fold
+          PSet pset-empty pset-len pset-empty? pset-contains? pset-add pset-remove pset-values
+          pset-union pset-intersection pset-difference)
+
+  (data (ChampNode K V)
+    (ChampBranch U32 U32 (FrozenBuffer K) (FrozenBuffer V) (FrozenBuffer (ChampNode K V)))
+    (ChampCollision U64 (FrozenBuffer K) (FrozenBuffer V)))
+
+  (record (PMap K V)
+    (len USize)
+    (root (ChampNode K V)))
+
+  (record (SetRes K V)
+    (node (ChampNode K V))
+    (added Bool))
+
+  (record (DelRes K V)
+    (node (ChampNode K V))
+    (removed Bool))
+
+  (defn mask-pos ((h U64) (shift U32)) U32
+    (as-u32 (bit-and (shr h shift) 31u64)))
+
+  (defn bit-for ((h U64) (shift U32)) U32
+    (shl 1u32 (mask-pos h shift)))
+
+  (defn sparse-index ((bitmap U32) (bit U32)) USize
+    (as-usize (popcnt (bit-and bitmap (- bit 1u32)))))
+
+  (defn (empty-node K V) () (ChampNode K V)
+    (ChampBranch 0u32 0u32
+      (freeze-buffer (the (Buffer K) (make-zeroed-buffer 0usize)))
+      (freeze-buffer (the (Buffer V) (make-zeroed-buffer 0usize)))
+      (freeze-buffer (the (Buffer (ChampNode K V)) (make-zeroed-buffer 0usize)))))
+
+  (defn (pmap-empty K V) () (PMap K V)
+    (make-PMap 0usize (empty-node)))
+
+  (defn (pmap-len K V) ((m (PMap K V))) USize
+    (PMap-len m))
+
+  (defn (pmap-empty? K V) ((m (PMap K V))) Bool
+    (= (PMap-len m) 0usize))
+
+  (defn (fbuf-insert T) ((fb (FrozenBuffer T)) (idx USize) (val T)) (FrozenBuffer T)
+    (let* ((n (frozen-length fb))
+           (buf (the (Buffer T) (make-zeroed-buffer (+ n 1usize)))))
+      (loop ((i 0usize))
+        (if (< i idx)
+            (begin (buffer-set! buf i (frozen-ref fb i)) (recur (+ i 1usize)))
+            ()))
+      (buffer-set! buf idx val)
+      (loop ((i idx))
+        (if (< i n)
+            (begin (buffer-set! buf (+ i 1usize) (frozen-ref fb i)) (recur (+ i 1usize)))
+            ()))
+      (freeze-buffer buf)))
+
+  (defn (fbuf-replace T) ((fb (FrozenBuffer T)) (idx USize) (val T)) (FrozenBuffer T)
+    (let* ((n (frozen-length fb))
+           (buf (the (Buffer T) (make-zeroed-buffer n))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (begin (buffer-set! buf i (frozen-ref fb i)) (recur (+ i 1usize)))
+            ()))
+      (buffer-set! buf idx val)
+      (freeze-buffer buf)))
+
+  (defn (fbuf-remove T) ((fb (FrozenBuffer T)) (idx USize)) (FrozenBuffer T)
+    (let* ((n (frozen-length fb))
+           (buf (the (Buffer T) (make-zeroed-buffer (- n 1usize)))))
+      (loop ((i 0usize))
+        (if (< i idx)
+            (begin (buffer-set! buf i (frozen-ref fb i)) (recur (+ i 1usize)))
+            ()))
+      (loop ((i (+ idx 1usize)))
+        (if (< i n)
+            (begin (buffer-set! buf (- i 1usize) (frozen-ref fb i)) (recur (+ i 1usize)))
+            ()))
+      (freeze-buffer buf)))
+
+  (defn (node-get (K Eq) V) ((node (ChampNode K V)) (key K) (h U64) (shift U32)) (Option V)
+    (match node
+      ((ChampCollision ch ks vs)
+       (if (!= ch h)
+           (the (Option V) None)
+           (let ((n (frozen-length ks)))
+             (loop ((i 0usize))
+               (if (< i n)
+                   (if (eq? (frozen-ref ks i) key)
+                       (Some (frozen-ref vs i))
+                       (recur (+ i 1usize)))
+                   (the (Option V) None))))))
+      ((ChampBranch dmap nmap ks vs cs)
+       (let ((bit (bit-for h shift)))
+         (if (!= (bit-and dmap bit) 0u32)
+             (let ((idx (sparse-index dmap bit)))
+               (if (eq? (frozen-ref ks idx) key)
+                   (Some (frozen-ref vs idx))
+                   (the (Option V) None)))
+             (if (!= (bit-and nmap bit) 0u32)
+                 (let ((idx (sparse-index nmap bit)))
+                   (node-get (frozen-ref cs idx) key h (+ shift 5u32)))
+                 (the (Option V) None)))))))
+
+  (defn (pmap-get (K Eq Hash) V) ((m (PMap K V)) (key K)) (Option V)
+    (node-get (PMap-root m) key (hash key) 0u32))
+
+  (defn (pmap-has? (K Eq Hash) V) ((m (PMap K V)) (key K)) Bool
+    (match (pmap-get m key)
+      (None false)
+      ((Some _) true)))
+
+  (defn (merge-two K V) ((k1 K) (v1 V) (h1 U64) (k2 K) (v2 V) (h2 U64) (shift U32)) (ChampNode K V)
+    (if (>= shift 65u32)
+        (let ((ks (the (Buffer K) (make-zeroed-buffer 2usize)))
+              (vs (the (Buffer V) (make-zeroed-buffer 2usize))))
+          (buffer-set! ks 0usize k1)
+          (buffer-set! ks 1usize k2)
+          (buffer-set! vs 0usize v1)
+          (buffer-set! vs 1usize v2)
+          (ChampCollision h1 (freeze-buffer ks) (freeze-buffer vs)))
+        (let ((p1 (mask-pos h1 shift))
+              (p2 (mask-pos h2 shift)))
+          (if (= p1 p2)
+              (let* ((child (merge-two k1 v1 h1 k2 v2 h2 (+ shift 5u32)))
+                     (cbuf (the (Buffer (ChampNode K V)) (make-zeroed-buffer 1usize))))
+                (buffer-set! cbuf 0usize child)
+                (ChampBranch 0u32 (shl 1u32 p1)
+                  (freeze-buffer (the (Buffer K) (make-zeroed-buffer 0usize)))
+                  (freeze-buffer (the (Buffer V) (make-zeroed-buffer 0usize)))
+                  (freeze-buffer cbuf)))
+              (let ((ks (the (Buffer K) (make-zeroed-buffer 2usize)))
+                    (vs (the (Buffer V) (make-zeroed-buffer 2usize))))
+                (if (< p1 p2)
+                    (begin
+                      (buffer-set! ks 0usize k1) (buffer-set! ks 1usize k2)
+                      (buffer-set! vs 0usize v1) (buffer-set! vs 1usize v2))
+                    (begin
+                      (buffer-set! ks 0usize k2) (buffer-set! ks 1usize k1)
+                      (buffer-set! vs 0usize v2) (buffer-set! vs 1usize v1)))
+                (ChampBranch (bit-or (shl 1u32 p1) (shl 1u32 p2)) 0u32
+                  (freeze-buffer ks)
+                  (freeze-buffer vs)
+                  (freeze-buffer (the (Buffer (ChampNode K V)) (make-zeroed-buffer 0usize)))))))))
+
+  (defn (node-set (K Eq Hash) V) ((node (ChampNode K V)) (key K) (val V) (h U64) (shift U32)) (SetRes K V)
+    (match node
+      ((ChampCollision ch ks vs)
+       (if (= ch h)
+           (let ((n (frozen-length ks)))
+             (loop ((i 0usize))
+               (if (< i n)
+                   (if (eq? (frozen-ref ks i) key)
+                       (make-SetRes (ChampCollision ch ks (fbuf-replace vs i val)) false)
+                       (recur (+ i 1usize)))
+                   (make-SetRes (ChampCollision ch (fbuf-insert ks n key) (fbuf-insert vs n val)) true))))
+           ; Collision node at wrong hash: push under branch (should not occur at shift >= 65)
+           (let ((cbuf (the (Buffer (ChampNode K V)) (make-zeroed-buffer 1usize))))
+             (buffer-set! cbuf 0usize node)
+             (let ((wrapped (ChampBranch 0u32 (bit-for ch shift)
+                              (freeze-buffer (the (Buffer K) (make-zeroed-buffer 0usize)))
+                              (freeze-buffer (the (Buffer V) (make-zeroed-buffer 0usize)))
+                              (freeze-buffer cbuf))))
+               (node-set wrapped key val h shift)))))
+      ((ChampBranch dmap nmap ks vs cs)
+       (let ((bit (bit-for h shift)))
+         (if (!= (bit-and dmap bit) 0u32)
+             (let ((idx (sparse-index dmap bit))
+                   (ek (frozen-ref ks (sparse-index dmap bit))))
+               (if (eq? ek key)
+                   (make-SetRes (ChampBranch dmap nmap ks (fbuf-replace vs idx val) cs) false)
+                   (let* ((ev (frozen-ref vs idx))
+                          (eh (hash ek))
+                          (sub (merge-two ek ev eh key val h (+ shift 5u32)))
+                          (nidx (sparse-index nmap bit)))
+                     (make-SetRes
+                       (ChampBranch (bit-xor dmap bit) (bit-or nmap bit)
+                         (fbuf-remove ks idx)
+                         (fbuf-remove vs idx)
+                         (fbuf-insert cs nidx sub))
+                       true))))
+             (if (!= (bit-and nmap bit) 0u32)
+                 (let* ((nidx (sparse-index nmap bit))
+                        (res (node-set (frozen-ref cs nidx) key val h (+ shift 5u32))))
+                   (make-SetRes
+                     (ChampBranch dmap nmap ks vs (fbuf-replace cs nidx (SetRes-node res)))
+                     (SetRes-added res)))
+                 (let ((didx (sparse-index dmap bit)))
+                   (make-SetRes
+                     (ChampBranch (bit-or dmap bit) nmap
+                       (fbuf-insert ks didx key)
+                       (fbuf-insert vs didx val)
+                       cs)
+                     true))))))))
+
+  (defn (pmap-set (K Eq Hash) V) ((m (PMap K V)) (key K) (val V)) (PMap K V)
+    (let ((res (node-set (PMap-root m) key val (hash key) 0u32)))
+      (make-PMap (if (SetRes-added res) (+ (PMap-len m) 1usize) (PMap-len m)) (SetRes-node res))))
+
+  (defn (node-delete (K Eq) V) ((node (ChampNode K V)) (key K) (h U64) (shift U32)) (DelRes K V)
+    (match node
+      ((ChampCollision ch ks vs)
+       (if (!= ch h)
+           (make-DelRes node false)
+           (let ((n (frozen-length ks)))
+             (loop ((i 0usize))
+               (if (< i n)
+                   (if (eq? (frozen-ref ks i) key)
+                       (make-DelRes (ChampCollision ch (fbuf-remove ks i) (fbuf-remove vs i)) true)
+                       (recur (+ i 1usize)))
+                   (make-DelRes node false))))))
+      ((ChampBranch dmap nmap ks vs cs)
+       (let ((bit (bit-for h shift)))
+         (if (!= (bit-and dmap bit) 0u32)
+             (let ((idx (sparse-index dmap bit)))
+               (if (eq? (frozen-ref ks idx) key)
+                   (make-DelRes
+                     (ChampBranch (bit-xor dmap bit) nmap
+                       (fbuf-remove ks idx)
+                       (fbuf-remove vs idx)
+                       cs)
+                     true)
+                   (make-DelRes node false)))
+             (if (!= (bit-and nmap bit) 0u32)
+                 (let* ((nidx (sparse-index nmap bit))
+                        (res (node-delete (frozen-ref cs nidx) key h (+ shift 5u32))))
+                   (if (not (DelRes-removed res))
+                       (make-DelRes node false)
+                       (let ((sub (DelRes-node res)))
+                         (match sub
+                           ((ChampBranch sd sn sks svs _)
+                            (cond
+                              ((and (= sd 0u32) (= sn 0u32))
+                               (make-DelRes
+                                 (ChampBranch dmap (bit-xor nmap bit) ks vs (fbuf-remove cs nidx))
+                                 true))
+                              ; Canonical CHAMP compression: pull single-entry child back up as data entry
+                              ((and (= sn 0u32) (= (frozen-length sks) 1usize))
+                               (let ((didx (sparse-index dmap bit)))
+                                 (make-DelRes
+                                   (ChampBranch (bit-or dmap bit) (bit-xor nmap bit)
+                                     (fbuf-insert ks didx (frozen-ref sks 0usize))
+                                     (fbuf-insert vs didx (frozen-ref svs 0usize))
+                                     (fbuf-remove cs nidx))
+                                   true)))
+                              (else
+                               (make-DelRes
+                                 (ChampBranch dmap nmap ks vs (fbuf-replace cs nidx sub))
+                                 true))))
+                           ((ChampCollision _ sks svs)
+                            (let ((kn (frozen-length sks)))
+                              (cond
+                                ((= kn 0usize)
+                                 (make-DelRes
+                                   (ChampBranch dmap (bit-xor nmap bit) ks vs (fbuf-remove cs nidx))
+                                   true))
+                                ((= kn 1usize)
+                                 (let ((didx (sparse-index dmap bit)))
+                                   (make-DelRes
+                                     (ChampBranch (bit-or dmap bit) (bit-xor nmap bit)
+                                       (fbuf-insert ks didx (frozen-ref sks 0usize))
+                                       (fbuf-insert vs didx (frozen-ref svs 0usize))
+                                       (fbuf-remove cs nidx))
+                                     true)))
+                                (else
+                                 (make-DelRes
+                                   (ChampBranch dmap nmap ks vs (fbuf-replace cs nidx sub))
+                                   true)))))))))
+                 (make-DelRes node false)))))))
+
+  (defn (pmap-delete (K Eq Hash) V) ((m (PMap K V)) (key K)) (PMap K V)
+    (let ((res (node-delete (PMap-root m) key (hash key) 0u32)))
+      (if (DelRes-removed res)
+          (make-PMap (- (PMap-len m) 1usize) (DelRes-node res))
+          m)))
+
+  (defn (collect-keys! K V) ((node (ChampNode K V)) (out (Vec K))) Unit
+    (match node
+      ((ChampCollision _ ks _)
+       (let ((n (frozen-length ks)))
+         (loop ((i 0usize))
+           (if (< i n) (begin (vec-push! out (frozen-ref ks i)) (recur (+ i 1usize))) ()))))
+      ((ChampBranch _ _ ks _ cs)
+       (let ((kn (frozen-length ks))
+             (cn (frozen-length cs)))
+         (loop ((i 0usize))
+           (if (< i kn) (begin (vec-push! out (frozen-ref ks i)) (recur (+ i 1usize))) ()))
+         (loop ((i 0usize))
+           (if (< i cn) (begin (collect-keys! (frozen-ref cs i) out) (recur (+ i 1usize))) ()))))))
+
+  (defn (collect-vals! K V) ((node (ChampNode K V)) (out (Vec V))) Unit
+    (match node
+      ((ChampCollision _ _ vs)
+       (let ((n (frozen-length vs)))
+         (loop ((i 0usize))
+           (if (< i n) (begin (vec-push! out (frozen-ref vs i)) (recur (+ i 1usize))) ()))))
+      ((ChampBranch _ _ _ vs cs)
+       (let ((vn (frozen-length vs))
+             (cn (frozen-length cs)))
+         (loop ((i 0usize))
+           (if (< i vn) (begin (vec-push! out (frozen-ref vs i)) (recur (+ i 1usize))) ()))
+         (loop ((i 0usize))
+           (if (< i cn) (begin (collect-vals! (frozen-ref cs i) out) (recur (+ i 1usize))) ()))))))
+
+  (defn (collect-entries! K V) ((node (ChampNode K V)) (out (Vec (Pair K V)))) Unit
+    (match node
+      ((ChampCollision _ ks vs)
+       (let ((n (frozen-length ks)))
+         (loop ((i 0usize))
+           (if (< i n) (begin (vec-push! out (make-Pair (frozen-ref ks i) (frozen-ref vs i))) (recur (+ i 1usize))) ()))))
+      ((ChampBranch _ _ ks vs cs)
+       (let ((kn (frozen-length ks))
+             (cn (frozen-length cs)))
+         (loop ((i 0usize))
+           (if (< i kn) (begin (vec-push! out (make-Pair (frozen-ref ks i) (frozen-ref vs i))) (recur (+ i 1usize))) ()))
+         (loop ((i 0usize))
+           (if (< i cn) (begin (collect-entries! (frozen-ref cs i) out) (recur (+ i 1usize))) ()))))))
+
+  (defn (fold-node K V Acc) ((node (ChampNode K V)) (acc Acc) (f (Fn (Acc K V) Acc))) Acc
+    (match node
+      ((ChampCollision _ ks vs)
+       (let ((n (frozen-length ks)))
+         (loop ((i 0usize) (a acc))
+           (if (< i n) (recur (+ i 1usize) (f a (frozen-ref ks i) (frozen-ref vs i))) a))))
+      ((ChampBranch _ _ ks vs cs)
+       (let* ((kn (frozen-length ks))
+              (cn (frozen-length cs))
+              (acc1 (loop ((i 0usize) (a acc))
+                      (if (< i kn) (recur (+ i 1usize) (f a (frozen-ref ks i) (frozen-ref vs i))) a))))
+         (loop ((i 0usize) (a acc1))
+           (if (< i cn) (recur (+ i 1usize) (fold-node (frozen-ref cs i) a f)) a))))))
+
+  (defn (pmap-keys K V) ((m (PMap K V))) (Vec K)
+    (let ((out (the (Vec K) (vec-with-capacity (PMap-len m)))))
+      (collect-keys! (PMap-root m) out)
+      out))
+
+  (defn (pmap-values K V) ((m (PMap K V))) (Vec V)
+    (let ((out (the (Vec V) (vec-with-capacity (PMap-len m)))))
+      (collect-vals! (PMap-root m) out)
+      out))
+
+  (defn (pmap-entries K V) ((m (PMap K V))) (Vec (Pair K V))
+    (let ((out (the (Vec (Pair K V)) (vec-with-capacity (PMap-len m)))))
+      (collect-entries! (PMap-root m) out)
+      out))
+
+  (defn (pmap-fold K V Acc) ((m (PMap K V)) (init Acc) (f (Fn (Acc K V) Acc))) Acc
+    (fold-node (PMap-root m) init f))
+
+  ; Persistent immutable set backed by CHAMP PMap[T, Unit]
+  (deftype PSet (T) (PMap T Unit))
+
+  (defn (pset-empty T) () (PSet T) (pmap-empty))
+  (defn (pset-len T) ((s (PSet T))) USize (pmap-len s))
+  (defn (pset-empty? T) ((s (PSet T))) Bool (pmap-empty? s))
+  (defn (pset-contains? (T Eq Hash)) ((s (PSet T)) (val T)) Bool (pmap-has? s val))
+  (defn (pset-add (T Eq Hash)) ((s (PSet T)) (val T)) (PSet T) (pmap-set s val ()))
+  (defn (pset-remove (T Eq Hash)) ((s (PSet T)) (val T)) (PSet T) (pmap-delete s val))
+  (defn (pset-values T) ((s (PSet T))) (Vec T) (pmap-keys s))
+
+  (defn (pset-union (T Eq Hash)) ((a (PSet T)) (b (PSet T))) (PSet T)
+    (if (< (pset-len a) (pset-len b))
+        (pmap-fold a b (fn ((acc (PSet T)) (k T) (_ Unit)) (PSet T) (pset-add acc k)))
+        (pmap-fold b a (fn ((acc (PSet T)) (k T) (_ Unit)) (PSet T) (pset-add acc k)))))
+
+  (defn (pset-intersection (T Eq Hash)) ((a (PSet T)) (b (PSet T))) (PSet T)
+    (let ((small (if (<= (pset-len a) (pset-len b)) a b))
+          (large (if (<= (pset-len a) (pset-len b)) b a)))
+      (pmap-fold small (the (PSet T) (pset-empty))
+        (fn ((acc (PSet T)) (k T) (_ Unit)) (PSet T)
+          (if (pset-contains? large k) (pset-add acc k) acc)))))
+
+  (defn (pset-difference (T Eq Hash)) ((a (PSet T)) (b (PSet T))) (PSet T)
+    (if (< (pset-len a) (pset-len b))
+        (pmap-fold a (the (PSet T) (pset-empty))
+          (fn ((acc (PSet T)) (k T) (_ Unit)) (PSet T)
+            (if (pset-contains? b k) acc (pset-add acc k))))
+        (pmap-fold b a (fn ((acc (PSet T)) (k T) (_ Unit)) (PSet T) (pset-remove acc k))))))

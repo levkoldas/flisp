@@ -1,0 +1,8 @@
+[package]
+name = "flisp-gc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flisp-common = { path = "../flisp-common" }
+flisp-ir = { path = "../flisp-ir" }

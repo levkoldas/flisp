@@ -1,0 +1,200 @@
+; Flisp Standard Library — Packed buffers, slices, byte codecs, and bulk numeric kernels
+(module std::buffer
+  (export sum-u64 sum-i64 byte-sum byte-count byte-find dot-u64
+          scale-add-u64! fold-slice-u64
+          read-u16-le read-u16-be read-u32-le read-u32-be read-u64-le read-u64-be
+          read-i16-le read-i16-be read-i32-le read-i32-be read-i64-le read-i64-be
+          read-f32-le read-f32-be read-f64-le read-f64-be
+          write-u16-le! write-u16-be! write-u32-le! write-u32-be! write-u64-le! write-u64-be!
+          write-i16-le! write-i16-be! write-i32-le! write-i32-be! write-i64-le! write-i64-be!
+          write-f32-le! write-f32-be! write-f64-le! write-f64-be!)
+
+  ; Reference kernel from Section 6: lowers to allocation-free, bounds-check-free unboxed loop!
+  (defn sum-u64 ((xs (ReadSlice U64))) U64
+    (let ((n (length xs)))
+      (loop ((i 0) (acc 0))
+        (if (< i n)
+            (recur (+ i 1) (+ acc (ref xs i)))
+            acc))))
+
+  (defn sum-i64 ((xs (ReadSlice I64))) I64
+    (let ((n (length xs)))
+      (loop ((i 0) (acc 0))
+        (if (< i n)
+            (recur (+ i 1) (+ acc (ref xs i)))
+            acc))))
+
+  (defn byte-sum ((bytes (ReadSlice U8))) U64
+    (let ((n (length bytes)))
+      (loop ((i 0) (sum 0u64))
+        (if (< i n)
+            (recur (+ i 1) (+ sum (as-u64 (ref bytes i))))
+            sum))))
+
+  ; Byte scan kernel
+  (defn byte-count ((bs (ReadSlice U8)) (needle U8)) U64
+    (let ((n (length bs)))
+      (loop ((i 0) (cnt 0u64))
+        (if (< i n)
+            (let ((b (ref bs i)))
+              (recur (+ i 1) (if (= b needle) (+ cnt 1u64) cnt)))
+            cnt))))
+
+  (defn byte-find ((bs (ReadSlice U8)) (needle U8)) I64
+    (let ((n (length bs)))
+      (loop ((i 0))
+        (if (< i n)
+            (if (= (ref bs i) needle)
+                (as-i64 i)
+                (recur (+ i 1)))
+            -1))))
+
+  (defn dot-u64 ((xs (ReadSlice U64)) (ys (ReadSlice U64))) U64
+    (let ((n (length xs)))
+      (if (!= n (length ys))
+          (raise "BoundsError: dot-u64 requires equal-length slices")
+          (loop ((i 0) (acc 0u64))
+            (if (< i n)
+                (recur (+ i 1) (+ acc (* (ref xs i) (ref ys i))))
+                acc)))))
+
+  ; Elementwise transform: dst[i] = alpha * src[i] + beta (overlap-safe when dst == src)
+  (defn scale-add-u64! ((dst (Slice U64)) (src (ReadSlice U64)) (alpha U64) (beta U64)) Unit
+    (let ((n (length src)))
+      (if (< (length dst) n)
+          (raise "BoundsError: scale-add-u64! destination shorter than source")
+          (loop ((i 0))
+            (if (< i n)
+                (begin
+                  (set! dst i (+ (* alpha (ref src i)) beta))
+                  (recur (+ i 1)))
+                ())))))
+
+  ; Higher-order fold over slice — specializes and eliminates callback closure when callback is known!
+  (defn fold-slice-u64 ((xs (ReadSlice U64)) (init U64) (f (Fn (U64 U64) U64))) U64
+    (let ((n (length xs)))
+      (loop ((i 0) (acc init))
+        (if (< i n)
+            (recur (+ i 1) (f acc (ref xs i)))
+            acc))))
+
+  ; Little-endian & big-endian byte codecs
+  (defn read-u16-le ((bs (ReadSlice U8)) (off USize)) U16
+    (bit-or (as-u16 (ref bs off)) (shl (as-u16 (ref bs (+ off 1))) 8u32)))
+
+  (defn read-u16-be ((bs (ReadSlice U8)) (off USize)) U16
+    (bit-or (shl (as-u16 (ref bs off)) 8u32) (as-u16 (ref bs (+ off 1)))))
+
+  (defn read-u32-le ((bs (ReadSlice U8)) (off USize)) U32
+    (let* ((b0 (as-u32 (ref bs off)))
+           (b1 (as-u32 (ref bs (+ off 1))))
+           (b2 (as-u32 (ref bs (+ off 2))))
+           (b3 (as-u32 (ref bs (+ off 3)))))
+      (bit-or b0
+              (bit-or (shl b1 8u32)
+                      (bit-or (shl b2 16u32) (shl b3 24u32))))))
+
+  (defn read-u32-be ((bs (ReadSlice U8)) (off USize)) U32
+    (let* ((b0 (as-u32 (ref bs off)))
+           (b1 (as-u32 (ref bs (+ off 1))))
+           (b2 (as-u32 (ref bs (+ off 2))))
+           (b3 (as-u32 (ref bs (+ off 3)))))
+      (bit-or (shl b0 24u32)
+              (bit-or (shl b1 16u32)
+                      (bit-or (shl b2 8u32) b3)))))
+
+  (defn read-u64-le ((bs (ReadSlice U8)) (off USize)) U64
+    (bit-or (as-u64 (read-u32-le bs off))
+            (shl (as-u64 (read-u32-le bs (+ off 4))) 32u32)))
+
+  (defn read-u64-be ((bs (ReadSlice U8)) (off USize)) U64
+    (bit-or (shl (as-u64 (read-u32-be bs off)) 32u32)
+            (as-u64 (read-u32-be bs (+ off 4)))))
+
+  (defn read-i16-le ((bs (ReadSlice U8)) (off USize)) I16
+    (as-i16 (read-u16-le bs off)))
+
+  (defn read-i16-be ((bs (ReadSlice U8)) (off USize)) I16
+    (as-i16 (read-u16-be bs off)))
+
+  (defn read-i32-le ((bs (ReadSlice U8)) (off USize)) I32
+    (as-i32 (read-u32-le bs off)))
+
+  (defn read-i32-be ((bs (ReadSlice U8)) (off USize)) I32
+    (as-i32 (read-u32-be bs off)))
+
+  (defn read-i64-le ((bs (ReadSlice U8)) (off USize)) I64
+    (as-i64 (read-u64-le bs off)))
+
+  (defn read-i64-be ((bs (ReadSlice U8)) (off USize)) I64
+    (as-i64 (read-u64-be bs off)))
+
+  (defn read-f32-le ((bs (ReadSlice U8)) (off USize)) F32
+    (bitcast-u32-f32 (read-u32-le bs off)))
+
+  (defn read-f32-be ((bs (ReadSlice U8)) (off USize)) F32
+    (bitcast-u32-f32 (read-u32-be bs off)))
+
+  (defn read-f64-le ((bs (ReadSlice U8)) (off USize)) F64
+    (bitcast-u64-f64 (read-u64-le bs off)))
+
+  (defn read-f64-be ((bs (ReadSlice U8)) (off USize)) F64
+    (bitcast-u64-f64 (read-u64-be bs off)))
+
+  (defn write-u16-le! ((bs (Slice U8)) (off USize) (v U16)) Unit
+    (set! bs off (as-u8 v))
+    (set! bs (+ off 1) (as-u8 (shr v 8u32))))
+
+  (defn write-u16-be! ((bs (Slice U8)) (off USize) (v U16)) Unit
+    (set! bs off (as-u8 (shr v 8u32)))
+    (set! bs (+ off 1) (as-u8 v)))
+
+  (defn write-u32-le! ((bs (Slice U8)) (off USize) (v U32)) Unit
+    (set! bs off (as-u8 v))
+    (set! bs (+ off 1) (as-u8 (shr v 8u32)))
+    (set! bs (+ off 2) (as-u8 (shr v 16u32)))
+    (set! bs (+ off 3) (as-u8 (shr v 24u32))))
+
+  (defn write-u32-be! ((bs (Slice U8)) (off USize) (v U32)) Unit
+    (set! bs off (as-u8 (shr v 24u32)))
+    (set! bs (+ off 1) (as-u8 (shr v 16u32)))
+    (set! bs (+ off 2) (as-u8 (shr v 8u32)))
+    (set! bs (+ off 3) (as-u8 v)))
+
+  (defn write-u64-le! ((bs (Slice U8)) (off USize) (v U64)) Unit
+    (write-u32-le! bs off (as-u32 v))
+    (write-u32-le! bs (+ off 4) (as-u32 (shr v 32u32))))
+
+  (defn write-u64-be! ((bs (Slice U8)) (off USize) (v U64)) Unit
+    (write-u32-be! bs off (as-u32 (shr v 32u32)))
+    (write-u32-be! bs (+ off 4) (as-u32 v)))
+
+  (defn write-i16-le! ((bs (Slice U8)) (off USize) (v I16)) Unit
+    (write-u16-le! bs off (as-u16 v)))
+
+  (defn write-i16-be! ((bs (Slice U8)) (off USize) (v I16)) Unit
+    (write-u16-be! bs off (as-u16 v)))
+
+  (defn write-i32-le! ((bs (Slice U8)) (off USize) (v I32)) Unit
+    (write-u32-le! bs off (as-u32 v)))
+
+  (defn write-i32-be! ((bs (Slice U8)) (off USize) (v I32)) Unit
+    (write-u32-be! bs off (as-u32 v)))
+
+  (defn write-i64-le! ((bs (Slice U8)) (off USize) (v I64)) Unit
+    (write-u64-le! bs off (as-u64 v)))
+
+  (defn write-i64-be! ((bs (Slice U8)) (off USize) (v I64)) Unit
+    (write-u64-be! bs off (as-u64 v)))
+
+  (defn write-f32-le! ((bs (Slice U8)) (off USize) (v F32)) Unit
+    (write-u32-le! bs off (bitcast-f32-u32 v)))
+
+  (defn write-f32-be! ((bs (Slice U8)) (off USize) (v F32)) Unit
+    (write-u32-be! bs off (bitcast-f32-u32 v)))
+
+  (defn write-f64-le! ((bs (Slice U8)) (off USize) (v F64)) Unit
+    (write-u64-le! bs off (bitcast-f64-u64 v)))
+
+  (defn write-f64-be! ((bs (Slice U8)) (off USize) (v F64)) Unit
+    (write-u64-be! bs off (bitcast-f64-u64 v))))

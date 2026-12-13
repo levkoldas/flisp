@@ -1,0 +1,268 @@
+; Flisp Standard Library — Packed multidimensional arrays and their strided views
+(module std::array
+  (export MDArray md-make md-rank md-extent md-length md-ref md-set!
+          md-linear-ref md-linear-set! md-slice md-permute md-reshape define-fixed-array)
+
+  (deftype MDArray (T) (MDStorage T))
+
+  ; Axes are private (extent, stride) pairs. Strides and offset count elements, not bytes.
+  ; Every view references the original typed buffer; there are no interior pointers or view chains.
+  (record (MDStorage T)
+    (owner (Buffer T))
+    (axes (Buffer USize))
+    (offset USize)
+    (length USize)
+    (packed Bool))
+
+  ; A native allocation must fit a signed address range. Allow for two header words,
+  ; up to 15 bytes of alignment padding, and the widest native element (one word).
+  (def md-max-elements USize 1152921504606846972usize)
+
+  (defn (md-rank T) ((a (MDArray T))) USize
+    (/ (buffer-length (MDStorage-axes a)) 2))
+
+  (defn (md-extent T) ((a (MDArray T)) (axis USize)) USize
+    (if (< axis (md-rank a))
+        (buffer-ref (MDStorage-axes a) (* axis 2))
+        (raise "array axis out of bounds")))
+
+  (defn (md-length T) ((a (MDArray T))) USize
+    (MDStorage-length a))
+
+  (defn md-empty-shape? ((shape (Buffer USize)) (rank USize)) Bool
+    (loop ((axis 0usize))
+      (if (= axis rank)
+          false
+          (if (= (buffer-ref shape axis) 0)
+              true
+              (recur (+ axis 1))))))
+
+  (defn md-allocate-axes ((rank USize)) (Buffer USize)
+    (if (<= rank (/ md-max-elements 2))
+        (make-buffer (* rank 2) 0usize)
+        (raise "array rank exceeds geometry size limit")))
+
+  ; Populate fresh geometry, leaving strides zero when they will be derived from a view.
+  (defn md-fill-shape! ((shape (Buffer USize)) (axes (Buffer USize))
+                       (packed Bool)) USize
+    (let* ((rank (buffer-length shape))
+           ; Test for zero before multiplying, so even huge empty shapes are valid.
+           (initial (if (md-empty-shape? shape rank) 0usize 1usize)))
+      (loop ((end rank) (n initial))
+        (if (= end 0)
+            n
+            (let* ((axis (- end 1))
+                   (slot (* axis 2))
+                   (extent (buffer-ref shape axis))
+                   (next (cond ((= n 0) 0usize)
+                               ((<= extent (/ md-max-elements n)) (* extent n))
+                               (else (raise "array shape exceeds storage size limit")))))
+              (buffer-set! axes slot extent)
+              (if (and packed (!= n 0)) (buffer-set! axes (+ slot 1) n) ())
+              (recur axis next))))))
+
+  (defn (md-make T) ((shape (Buffer USize)) (init T)) (MDArray T)
+    (let* ((axes (md-allocate-axes (buffer-length shape)))
+           (count (md-fill-shape! shape axes true)))
+      (make-MDStorage (make-buffer count init) axes 0 count true)))
+
+  (defn (md-index T) ((a (MDArray T)) (index (Buffer USize))) USize
+    (let* ((axes (MDStorage-axes a)) (rank (md-rank a)))
+      (cond
+        ((!= (buffer-length index) rank) (raise "array index rank mismatch"))
+        ((= (md-length a) 0) (raise "array index out of bounds"))
+        (else
+         (loop ((axis 0usize) (offset (MDStorage-offset a)))
+           (if (= axis rank)
+               offset
+               (let* ((i (buffer-ref index axis)) (slot (* axis 2)))
+                 (if (< i (buffer-ref axes slot))
+                     (recur (+ axis 1) (+ offset (* i (buffer-ref axes (+ slot 1)))))
+                     (raise "array index out of bounds")))))))))
+
+  (defn (md-ref T) ((a (MDArray T)) (index (Buffer USize))) T
+    (buffer-ref (MDStorage-owner a) (md-index a index)))
+
+  (defn (md-set! T) ((a (MDArray T)) (index (Buffer USize)) (value T)) Unit
+    (buffer-set! (MDStorage-owner a) (md-index a index) value))
+
+  ; Logical row-major order, even when the view has gaps or swapped axes.
+  (defn (md-linear-index T) ((a (MDArray T)) (index USize)) USize
+    (cond
+      ((>= index (md-length a)) (raise "array linear index out of bounds"))
+      ((MDStorage-packed a) (+ (MDStorage-offset a) index))
+      (else
+       (let ((axes (MDStorage-axes a)))
+         (loop ((end (md-rank a)) (i index) (offset (MDStorage-offset a)))
+           (if (= end 0)
+               offset
+               (let* ((axis (- end 1)) (slot (* axis 2))
+                      (extent (buffer-ref axes slot)))
+                 (recur axis (/ i extent)
+                        (+ offset (* (% i extent) (buffer-ref axes (+ slot 1))))))))))))
+
+  (defn (md-linear-ref T) ((a (MDArray T)) (index USize)) T
+    (buffer-ref (MDStorage-owner a) (md-linear-index a index)))
+
+  (defn (md-linear-set! T) ((a (MDArray T)) (index USize) (value T)) Unit
+    (buffer-set! (MDStorage-owner a) (md-linear-index a index) value))
+
+  ; New index i maps to old index start + i * step independently at each axis.
+  ; A zero count admits start=extent. Other axes are still validated in an empty slice.
+  (defn (md-slice T) ((a (MDArray T)) (starts (Buffer USize))
+                      (counts (Buffer USize)) (steps (Buffer USize))) (MDArray T)
+    (let* ((from (MDStorage-axes a)) (rank (md-rank a)))
+      (if (and (= (buffer-length starts) rank)
+               (= (buffer-length counts) rank)
+               (= (buffer-length steps) rank))
+          (let ((axes (make-buffer (buffer-length from) 0usize)))
+            (loop ((end rank) (n (if (= (md-length a) 0) 0usize 1usize))
+                   (offset (MDStorage-offset a)) (packed true))
+              (if (= end 0)
+                  (make-MDStorage (MDStorage-owner a) axes offset n packed)
+                  (let* ((axis (- end 1)) (slot (* axis 2))
+                         (extent (buffer-ref from slot))
+                         (start (buffer-ref starts axis))
+                         (count (buffer-ref counts axis))
+                         (step (buffer-ref steps axis)))
+                    (cond
+                      ((= step 0) (raise "array slice step must be positive"))
+                      ((if (= count 0)
+                           (> start extent)
+                           (or (>= start extent)
+                               ; Check without overflowing start + (count - 1) * step.
+                               (> (- count 1) (/ (- (- extent 1) start) step))))
+                       (raise "array slice out of bounds"))
+                      (else
+                       ; Each count fits its source axis. For nonempty results, the checked
+                       ; first and last coordinates bound the new offset and every used stride.
+                       (let* ((next (* n count))
+                              (old-stride (buffer-ref from (+ slot 1)))
+                              ; A singleton never uses its stride; a huge step here is valid.
+                              (stride (if (or (= next 0) (= count 1)) 0 (* old-stride step)))
+                              (base (if (= next 0) 0 (+ offset (* start old-stride)))))
+                         (buffer-set! axes slot count)
+                         (buffer-set! axes (+ slot 1) stride)
+                         (recur axis next base (and packed (or (<= count 1) (= stride n)))))))))))
+          (raise "array slice rank mismatch"))))
+
+  ; order[i] names the old axis which becomes new axis i; (1, 0) transposes rank two.
+  (defn (md-permute T) ((a (MDArray T)) (order (Buffer USize))) (MDArray T)
+    (let* ((from (MDStorage-axes a)) (rank (md-rank a)))
+      (if (= (buffer-length order) rank)
+          (let ((axes (make-buffer (buffer-length from) 0usize)))
+            ; Use the output extent slots as a temporary seen set, not a second allocation.
+            (loop ((i 0usize))
+              (if (< i rank)
+                  (let ((old (buffer-ref order i)))
+                    (cond
+                      ((>= old rank) (raise "array permutation axis out of bounds"))
+                      ((!= (buffer-ref axes (* old 2)) 0) (raise "array permutation repeats an axis"))
+                      (else
+                       (buffer-set! axes (* old 2) 1)
+                       (recur (+ i 1)))))
+                  ()))
+            (loop ((end rank) (n (if (= (md-length a) 0) 0usize 1usize)) (packed true))
+              (if (= end 0)
+                  (make-MDStorage (MDStorage-owner a) axes (MDStorage-offset a) n packed)
+                  (let* ((axis (- end 1)) (slot (* axis 2))
+                         (old-slot (* (buffer-ref order axis) 2))
+                         (extent (buffer-ref from old-slot))
+                         (stride (buffer-ref from (+ old-slot 1))))
+                    (buffer-set! axes slot extent)
+                    (buffer-set! axes (+ slot 1) stride)
+                    (recur axis (* n extent) (and packed (or (<= extent 1) (= stride n))))))))
+          (raise "array permutation rank mismatch"))))
+
+  ; Split one old stride run into trailing new axes. Singleton axes have no stride.
+  (defn md-reshape-run! ((axes (Buffer USize)) (end USize)
+                         (count USize) (stride USize)) USize
+    (loop ((end end) (left count) (step stride))
+      (if (= left 1)
+          end
+          (let* ((axis (- end 1)) (slot (* axis 2))
+                 (extent (buffer-ref axes slot)))
+            (if (= extent 1)
+                (recur axis left step)
+                (let ((remaining (/ left extent)))
+                  (if (!= (* remaining extent) left)
+                      (raise "array reshape would require copying")
+                      (begin
+                        (buffer-set! axes (+ slot 1) step)
+                        (recur axis remaining (* step extent))))))))))
+
+  ; A row-major traversal of each coalescible run has a constant stride.
+  ; Its boundary must also be a boundary between new axes.
+  (defn md-reshape-strides! ((old (Buffer USize)) (axes (Buffer USize))) Unit
+    (loop ((src (/ (buffer-length old) 2)) (dst (/ (buffer-length axes) 2))
+           (count 1usize) (stride 1usize))
+      (if (= src 0)
+          (begin (md-reshape-run! axes dst count stride) ())
+          (let* ((axis (- src 1)) (slot (* axis 2))
+                 (extent (buffer-ref old slot)) (step (buffer-ref old (+ slot 1))))
+            (cond
+              ((= extent 1) (recur axis dst count stride))
+              ((= count 1) (recur axis dst extent step))
+              ((= step (* count stride)) (recur axis dst (* count extent) stride))
+              (else (recur axis (md-reshape-run! axes dst count stride) extent step)))))))
+
+  (defn (md-reshape T) ((a (MDArray T)) (shape (Buffer USize))) (MDArray T)
+    (let* ((packed (or (MDStorage-packed a) (= (md-length a) 0)))
+           (axes (md-allocate-axes (buffer-length shape)))
+           (count (md-fill-shape! shape axes packed)))
+      (if (!= count (md-length a))
+          (raise "array reshape changes the element count")
+          (begin
+            (if packed () (md-reshape-strides! (MDStorage-axes a) axes))
+            (make-MDStorage (MDStorage-owner a) axes (MDStorage-offset a) count packed)))))
+
+  ; (define-fixed-array Matrix matrix-ref matrix-set! (2 3))
+  ; Expands to (Matrix T), a transparent packed Array alias, and generic accessors.
+  ; The extent expressions are checked by deftype and become constants in the accessors.
+  (defmacro define-fixed-array (name getter setter shape)
+    (let* ((fold (fn (self f init xs)
+                   (if (null? xs) init (f (car xs) (self self f init (cdr xs))))))
+           (axes (map (fn (extent)
+                        (list extent
+                              (datum->syntax (syntax extent) (gensym "extent"))
+                              (datum->syntax (syntax index) (gensym "index"))))
+                      (syntax->list shape)))
+           (extent-of (fn (axis) (car (cdr axis))))
+           (index-of (fn (axis) (car (cdr (cdr axis)))))
+           (size (fold fold (fn (axis tail) (quasisyntax (* (unsyntax (extent-of axis)) (unsyntax tail))))
+                       1 axes))
+           (size-with-zero (fold fold (fn (axis tail)
+                                       (quasisyntax (if (= (unsyntax (extent-of axis)) 0) 0 (unsyntax tail))))
+                                 size axes))
+           (checked-size (fold fold (fn (axis tail)
+                                     (quasisyntax (if (< (unsyntax (extent-of axis)) 0) -1 (unsyntax tail))))
+                               size-with-zero axes))
+           (linearize (fn (self offset xs)
+                        (if (null? xs)
+                            offset
+                            (let ((axis (car xs)))
+                              (self self
+                                    (quasisyntax (+ (* (unsyntax offset) (unsyntax (extent-of axis)))
+                                                    (unsyntax (index-of axis))))
+                                    (cdr xs))))))
+           (index (fold fold (fn (axis tail)
+                               (quasisyntax
+                                 (if (< (unsyntax (index-of axis)) (unsyntax (extent-of axis)))
+                                     (unsyntax tail)
+                                     (raise "fixed array index out of bounds"))))
+                        (linearize linearize (syntax 0usize) axes) axes))
+           (params (map (fn (axis) (quasisyntax ((unsyntax (index-of axis)) USize))) axes))
+           (type-extents (map (fn (axis) (quasisyntax ((unsyntax (extent-of axis)) (unsyntax (car axis))))) axes))
+           (value-extents (map (fn (axis)
+                                (quasisyntax ((unsyntax (extent-of axis)) (as-usize (the I64 (unsyntax (car axis)))))))
+                              axes)))
+      (quasisyntax
+        (begin
+          (deftype (unsyntax name) (T)
+            (Array T (let ((unsyntax-splicing type-extents)) (unsyntax checked-size))))
+          (defn ((unsyntax getter) T) ((storage ((unsyntax name) T)) (unsyntax-splicing params)) T
+            (let ((unsyntax-splicing value-extents))
+              (array-ref storage (unsyntax index))))
+          (defn ((unsyntax setter) T) ((storage ((unsyntax name) T)) (unsyntax-splicing params) (value T)) Unit
+            (let ((unsyntax-splicing value-extents))
+              (array-set! storage (unsyntax index) value))))))))

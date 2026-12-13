@@ -1,0 +1,248 @@
+; Flisp Standard Library — Binary/Text Codecs (RFC 4648 Base64, Base64URL, Hex, LEB128)
+(module std::codecs
+  (import std::core (Pair make-Pair))
+  (export base64-encode base64-decode base64url-encode base64url-decode
+          hex-encode hex-decode
+          leb128-encode-u64 leb128-decode-u64 leb128-encode-i64 leb128-decode-i64)
+
+  ; --- RFC 4648 Base64 (Standard & URL-Safe) ---
+
+  (defn b64-char ((idx U8) (url-safe Bool)) U8
+    (cond
+      ((< idx 26u8) (+ 65u8 idx))
+      ((< idx 52u8) (+ 71u8 idx))
+      ((< idx 62u8) (- idx 4u8))
+      ((= idx 62u8) (if url-safe 45u8 43u8)) ; '-' or '+'
+      (else (if url-safe 95u8 47u8))))       ; '_' or '/'
+
+  (defn b64-val ((b U8) (url-safe Bool)) I64
+    (cond
+      ((and (>= b 65u8) (<= b 90u8)) (as-i64 (- b 65u8)))
+      ((and (>= b 97u8) (<= b 122u8)) (+ 26 (as-i64 (- b 97u8))))
+      ((and (>= b 48u8) (<= b 57u8)) (+ 52 (as-i64 (- b 48u8))))
+      ((= b (if url-safe 45u8 43u8)) 62)
+      ((= b (if url-safe 95u8 47u8)) 63)
+      (else -1)))
+
+  (defn b64-encode-impl ((bytes (ReadSlice U8)) (url-safe Bool) (pad Bool)) String
+    (let* ((n (length bytes))
+           (full (/ n 3usize))
+           (rem (% n 3usize))
+           (out-len (+ (* full 4usize)
+                       (if (= rem 0usize) 0usize
+                           (if pad 4usize (+ rem 1usize)))))
+           (out (the (Buffer U8) (make-zeroed-buffer out-len))))
+      (loop ((i 0usize) (o 0usize))
+        (if (< (+ i 2usize) n)
+            (let ((b0 (ref bytes i))
+                  (b1 (ref bytes (+ i 1usize)))
+                  (b2 (ref bytes (+ i 2usize))))
+              (buffer-set! out o (b64-char (shr b0 2u32) url-safe))
+              (buffer-set! out (+ o 1usize) (b64-char (bit-or (shl (bit-and b0 3u8) 4u32) (shr b1 4u32)) url-safe))
+              (buffer-set! out (+ o 2usize) (b64-char (bit-or (shl (bit-and b1 15u8) 2u32) (shr b2 6u32)) url-safe))
+              (buffer-set! out (+ o 3usize) (b64-char (bit-and b2 63u8) url-safe))
+              (recur (+ i 3usize) (+ o 4usize)))
+            (let ((left (- n i)))
+              (cond
+                ((= left 1usize)
+                 (let ((b0 (ref bytes i)))
+                   (buffer-set! out o (b64-char (shr b0 2u32) url-safe))
+                   (buffer-set! out (+ o 1usize) (b64-char (shl (bit-and b0 3u8) 4u32) url-safe))
+                   (if pad
+                       (begin
+                         (buffer-set! out (+ o 2usize) 61u8)
+                         (buffer-set! out (+ o 3usize) 61u8))
+                       ())))
+                ((= left 2usize)
+                 (let ((b0 (ref bytes i))
+                       (b1 (ref bytes (+ i 1usize))))
+                   (buffer-set! out o (b64-char (shr b0 2u32) url-safe))
+                   (buffer-set! out (+ o 1usize) (b64-char (bit-or (shl (bit-and b0 3u8) 4u32) (shr b1 4u32)) url-safe))
+                   (buffer-set! out (+ o 2usize) (b64-char (shl (bit-and b1 15u8) 2u32) url-safe))
+                   (if pad (buffer-set! out (+ o 3usize) 61u8) ())))
+                (else ())))))
+      (bytes->string out)))
+
+  (defn base64-encode ((bytes (ReadSlice U8))) String
+    (b64-encode-impl bytes false true))
+
+  (defn base64url-encode ((bytes (ReadSlice U8))) String
+    (b64-encode-impl bytes true false))
+
+  (defn b64-decode-impl ((s String) (url-safe Bool) (require-pad Bool)) (Buffer U8)
+    (let ((raw-n (string-byte-len s)))
+      (if (= raw-n 0usize)
+          (the (Buffer U8) (make-zeroed-buffer 0usize))
+          (begin
+            (if (and require-pad (!= (% raw-n 4usize) 0usize))
+                (raise "CodecError: invalid base64 length")
+                ())
+            (let* ((pad (cond
+                          ((and (>= raw-n 2usize) (= (string-byte-at s (- raw-n 1usize)) 61u8)
+                                (= (string-byte-at s (- raw-n 2usize)) 61u8)) 2usize)
+                          ((= (string-byte-at s (- raw-n 1usize)) 61u8) 1usize)
+                          (else 0usize)))
+                   (n (- raw-n pad)))
+              (if (and (> pad 0usize) (!= (% raw-n 4usize) 0usize))
+                  (raise "CodecError: invalid base64 padding")
+                  ())
+              (let ((rem (% n 4usize)))
+                (if (= rem 1usize)
+                    (raise "CodecError: invalid base64 length")
+                    ())
+                (let* ((full (/ n 4usize))
+                       (out-len (+ (* full 3usize) (if (= rem 0usize) 0usize (- rem 1usize))))
+                       (out (the (Buffer U8) (make-zeroed-buffer out-len))))
+                  (loop ((i 0usize) (o 0usize))
+                    (if (< (+ i 3usize) n)
+                        (let ((v0 (b64-val (string-byte-at s i) url-safe))
+                              (v1 (b64-val (string-byte-at s (+ i 1usize)) url-safe))
+                              (v2 (b64-val (string-byte-at s (+ i 2usize)) url-safe))
+                              (v3 (b64-val (string-byte-at s (+ i 3usize)) url-safe)))
+                          (if (or (< v0 0) (or (< v1 0) (or (< v2 0) (< v3 0))))
+                              (raise "CodecError: invalid base64 character")
+                              (begin
+                                (buffer-set! out o (as-u8 (bit-or (shl v0 2u32) (shr v1 4u32))))
+                                (buffer-set! out (+ o 1usize) (as-u8 (bit-or (shl (bit-and v1 15) 4u32) (shr v2 2u32))))
+                                (buffer-set! out (+ o 2usize) (as-u8 (bit-or (shl (bit-and v2 3) 6u32) v3)))
+                                (recur (+ i 4usize) (+ o 3usize)))))
+                        (cond
+                          ((= rem 2usize)
+                           (let ((v0 (b64-val (string-byte-at s i) url-safe))
+                                 (v1 (b64-val (string-byte-at s (+ i 1usize)) url-safe)))
+                             (if (or (< v0 0) (< v1 0))
+                                 (raise "CodecError: invalid base64 character")
+                                 (if (!= (bit-and v1 15) 0)
+                                     (raise "CodecError: non-canonical base64 trailing bits")
+                                     (buffer-set! out o (as-u8 (bit-or (shl v0 2u32) (shr v1 4u32))))))))
+                          ((= rem 3usize)
+                           (let ((v0 (b64-val (string-byte-at s i) url-safe))
+                                 (v1 (b64-val (string-byte-at s (+ i 1usize)) url-safe))
+                                 (v2 (b64-val (string-byte-at s (+ i 2usize)) url-safe)))
+                             (if (or (< v0 0) (or (< v1 0) (< v2 0)))
+                                 (raise "CodecError: invalid base64 character")
+                                 (if (!= (bit-and v2 3) 0)
+                                     (raise "CodecError: non-canonical base64 trailing bits")
+                                     (begin
+                                       (buffer-set! out o (as-u8 (bit-or (shl v0 2u32) (shr v1 4u32))))
+                                       (buffer-set! out (+ o 1usize) (as-u8 (bit-or (shl (bit-and v1 15) 4u32) (shr v2 2u32)))))))))
+                          (else ()))))
+                  out)))))))
+
+  (defn base64-decode ((s String)) (Buffer U8)
+    (b64-decode-impl s false true))
+
+  (defn base64url-decode ((s String)) (Buffer U8)
+    (b64-decode-impl s true false))
+
+  ; --- Hexadecimal Codec ---
+
+  (defn hex-nib ((v U8)) U8
+    (if (< v 10u8) (+ 48u8 v) (+ 87u8 v)))
+
+  (defn hex-val ((b U8)) I64
+    (cond
+      ((and (>= b 48u8) (<= b 57u8)) (as-i64 (- b 48u8)))
+      ((and (>= b 97u8) (<= b 102u8)) (+ 10 (as-i64 (- b 97u8))))
+      ((and (>= b 65u8) (<= b 70u8)) (+ 10 (as-i64 (- b 65u8))))
+      (else -1)))
+
+  (defn hex-encode ((bytes (ReadSlice U8))) String
+    (let* ((n (length bytes))
+           (out (the (Buffer U8) (make-zeroed-buffer (* n 2usize)))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (let ((b (ref bytes i)))
+              (buffer-set! out (* i 2usize) (hex-nib (shr b 4u32)))
+              (buffer-set! out (+ (* i 2usize) 1usize) (hex-nib (bit-and b 15u8)))
+              (recur (+ i 1usize)))
+            (bytes->string out)))))
+
+  (defn hex-decode ((s String)) (Buffer U8)
+    (let ((n (string-byte-len s)))
+      (if (!= (% n 2usize) 0usize)
+          (raise "CodecError: hex string must have even length")
+          (let* ((out-len (/ n 2usize))
+                 (out (the (Buffer U8) (make-zeroed-buffer out-len))))
+            (loop ((i 0usize))
+              (if (< i out-len)
+                  (let ((hi (hex-val (string-byte-at s (* i 2usize))))
+                        (lo (hex-val (string-byte-at s (+ (* i 2usize) 1usize)))))
+                    (if (or (< hi 0) (< lo 0))
+                        (raise "CodecError: invalid hex character")
+                        (begin
+                          (buffer-set! out i (as-u8 (bit-or (shl hi 4u32) lo)))
+                          (recur (+ i 1usize)))))
+                  out))))))
+
+  ; --- Unsigned & Signed LEB128 Varints ---
+
+  (defn leb128-encode-u64 ((v U64)) (Buffer U8)
+    (let ((tmp (the (Buffer U8) (make-zeroed-buffer 10usize))))
+      (let ((len (loop ((cur v) (i 0usize))
+                   (let ((low (as-u8 (bit-and cur 127u64)))
+                         (rest (shr cur 7u32)))
+                     (if (= rest 0u64)
+                         (begin (buffer-set! tmp i low) (+ i 1usize))
+                         (begin (buffer-set! tmp i (bit-or low 128u8)) (recur rest (+ i 1usize))))))))
+        (let ((out (the (Buffer U8) (make-zeroed-buffer len))))
+          (loop ((i 0usize))
+            (if (< i len)
+                (begin (buffer-set! out i (buffer-ref tmp i)) (recur (+ i 1usize)))
+                out))))))
+
+  (defn leb128-decode-u64 ((bs (ReadSlice U8)) (off USize)) (Pair U64 USize)
+    (let ((n (length bs)))
+      (loop ((i off) (shift 0u32) (acc 0u64))
+        (if (>= i n)
+            (raise "CodecError: truncated unsigned LEB128")
+            (let* ((b (ref bs i))
+                   (low (as-u64 (bit-and b 127u8)))
+                   (more (!= (bit-and b 128u8) 0u8)))
+              (if (and (= shift 63u32) (> low 1u64))
+                  (raise "CodecError: unsigned LEB128 overflow")
+                  (let ((next-acc (bit-or acc (shl low shift))))
+                    (if more
+                        (if (>= shift 63u32)
+                            (raise "CodecError: unsigned LEB128 overflow")
+                            (recur (+ i 1usize) (+ shift 7u32) next-acc))
+                        (make-Pair next-acc (+ (- i off) 1usize))))))))))
+
+  (defn leb128-encode-i64 ((v I64)) (Buffer U8)
+    (let ((tmp (the (Buffer U8) (make-zeroed-buffer 10usize))))
+      (let ((len (loop ((cur v) (i 0usize))
+                   (let* ((low (as-u8 (bit-and (as-u64 cur) 127u64)))
+                          (rest (shr cur 7u32))
+                          (sign-bit (!= (bit-and low 64u8) 0u8))
+                          (done (or (and (= rest 0) (not sign-bit))
+                                    (and (= rest -1) sign-bit))))
+                     (if done
+                         (begin (buffer-set! tmp i low) (+ i 1usize))
+                         (begin (buffer-set! tmp i (bit-or low 128u8)) (recur rest (+ i 1usize))))))))
+        (let ((out (the (Buffer U8) (make-zeroed-buffer len))))
+          (loop ((i 0usize))
+            (if (< i len)
+                (begin (buffer-set! out i (buffer-ref tmp i)) (recur (+ i 1usize)))
+                out))))))
+
+  (defn leb128-decode-i64 ((bs (ReadSlice U8)) (off USize)) (Pair I64 USize)
+    (let ((n (length bs)))
+      (loop ((i off) (shift 0u32) (acc 0u64))
+        (if (>= i n)
+            (raise "CodecError: truncated signed LEB128")
+            (let* ((b (ref bs i))
+                   (low (as-u64 (bit-and b 127u8)))
+                   (more (!= (bit-and b 128u8) 0u8)))
+              (if (and (= shift 63u32) (and (!= low 0u64) (!= low 127u64)))
+                  (raise "CodecError: signed LEB128 overflow")
+                  (let ((next-acc (bit-or acc (shl low shift))))
+                    (if more
+                        (if (>= shift 63u32)
+                            (raise "CodecError: signed LEB128 overflow")
+                            (recur (+ i 1usize) (+ shift 7u32) next-acc))
+                        (let* ((sign-bit (!= (bit-and b 64u8) 0u8))
+                               (next-shift (+ shift 7u32))
+                               (extended (if (and sign-bit (< next-shift 64u32))
+                                             (bit-or next-acc (shl 18446744073709551615u64 next-shift))
+                                             next-acc)))
+                          (make-Pair (as-i64 extended) (+ (- i off) 1usize))))))))))))

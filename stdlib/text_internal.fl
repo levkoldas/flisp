@@ -1,0 +1,59 @@
+(module std::text_internal
+  (export text-add text-product copy-string-range! copy-string-bytes! join-three join-strings)
+
+  (defn text-add ((a USize) (b USize)) USize
+    (if (> b (- 9223372036854775807usize a))
+        (raise "OverflowError: string length overflow")
+        (+ a b)))
+
+  (defn text-product ((n USize) (width USize)) USize
+    (if (and (!= width 0usize) (> n (/ 9223372036854775807usize width)))
+        (raise "OverflowError: string length overflow")
+        (* n width)))
+
+  (defn copy-string-range! ((dst (Buffer U8)) (offset USize) (src String)
+                            (start USize) (end USize)) USize
+    (loop ((i start) (pos offset))
+      (if (< i end)
+          (begin
+            (buffer-set! dst pos (string-byte-at src i))
+            (recur (+ i 1usize) (+ pos 1usize)))
+          pos)))
+
+  (defn copy-string-bytes! ((dst (Buffer U8)) (offset USize) (src String)) USize
+    (copy-string-range! dst offset src 0usize (string-byte-len src)))
+
+  (defn join-three ((a String) (b String) (c String)) String
+    (let ((na (string-byte-len a)) (nb (string-byte-len b)) (nc (string-byte-len c)))
+      (cond
+        ((= na 0usize) (string-concat b c))
+        ((= nb 0usize) (string-concat a c))
+        ((= nc 0usize) (string-concat a b))
+        (else
+         (let* ((size (text-add (text-add na nb) nc))
+                (out (the (Buffer U8) (make-zeroed-buffer size)))
+                (first (copy-string-range! out 0usize a 0usize na))
+                (second (copy-string-range! out first b 0usize nb)))
+           (copy-string-range! out second c 0usize nc)
+           (bytes->string out))))))
+
+  (defn join-strings ((items (Buffer String)) (n USize) (sep String)
+                      (prefix String) (suffix String)) String
+    (let* ((width (string-byte-len sep))
+           (outer (text-add (string-byte-len prefix) (string-byte-len suffix)))
+           (fixed (text-add outer (text-product (if (= n 0usize) 0usize (- n 1usize)) width)))
+           (size (loop ((i 0usize) (total fixed))
+                   (if (< i n)
+                       (recur (+ i 1usize) (text-add total (string-byte-len (buffer-ref items i))))
+                       total)))
+           (out (the (Buffer U8) (make-zeroed-buffer size)))
+           (start (copy-string-bytes! out 0usize prefix)))
+      (loop ((i 0usize) (offset start))
+        (if (< i n)
+            (let ((pos (if (or (= i 0usize) (= width 0usize))
+                           offset
+                           (copy-string-range! out offset sep 0usize width))))
+              (recur (+ i 1usize) (copy-string-bytes! out pos (buffer-ref items i))))
+            (begin
+              (copy-string-bytes! out offset suffix)
+              (bytes->string out)))))))

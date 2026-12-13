@@ -1,0 +1,155 @@
+; Flisp Standard Library — Formatting Helpers (O(n) hex, binary, lists, key-value)
+(module std::fmt
+  (import std::vec (Vec vec-len vec-get))
+  (import std::text_internal (text-add copy-string-range! copy-string-bytes! join-three join-strings))
+  (import std::protocol (Display to-string))
+  (export u64->hex i64->hex u64->bin f64->fixed fmt-bigint fmt-kv fmt-vec fmt-template)
+
+  (defn hex-nibble ((n U64)) U8
+    (let ((b (as-u8 n)))
+      (if (< b 10u8) (+ 48u8 b) (+ 87u8 b))))
+
+  (defn hex-magnitude ((v U64) (neg Bool)) String
+    (if (= v 0u64)
+        "0x0"
+        (let* ((base (if neg 1usize 0usize))
+               (digits (- 16usize (shr (as-usize (clz v)) 2u32)))
+               (size (+ base (+ digits 2usize)))
+               (out (the (Buffer U8) (make-zeroed-buffer size))))
+          (if neg (buffer-set! out 0usize 45u8) ())
+          (buffer-set! out base 48u8)
+          (buffer-set! out (+ base 1usize) 120u8)
+          (loop ((cur v) (pos size))
+            (if (> cur 0u64)
+                (begin
+                  (buffer-set! out (- pos 1usize) (hex-nibble (bit-and cur 15u64)))
+                  (recur (shr cur 4u32) (- pos 1usize)))
+                (bytes->string out))))))
+
+  (defn u64->hex ((v U64)) String
+    (hex-magnitude v false))
+
+  (defn u64->bin ((v U64)) String
+    (if (= v 0u64)
+        "0b0"
+        (let* ((size (- 66usize (as-usize (clz v))))
+               (out (the (Buffer U8) (make-zeroed-buffer size))))
+          (buffer-set! out 0usize 48u8)
+          (buffer-set! out 1usize 98u8)
+          (loop ((cur v) (pos size))
+            (if (> cur 0u64)
+                (begin
+                  (buffer-set! out (- pos 1usize) (+ 48u8 (as-u8 (bit-and cur 1u64))))
+                  (recur (shr cur 1u32) (- pos 1usize)))
+                (bytes->string out))))))
+
+  (defn i64->hex ((v I64)) String
+    (if (< v 0)
+        (hex-magnitude (if (= v -9223372036854775808) 9223372036854775808u64 (as-u64 (- 0 v))) true)
+        (hex-magnitude (as-u64 v) false)))
+
+  (defn fixed-decimal ((q String) (d USize) (neg Bool)) String
+    (if (= d 0usize)
+        (if neg (string-concat "-" q) q)
+        (let* ((n (string-byte-len q))
+               (base (if neg 1usize 0usize))
+               (whole (if (> n d) (- n d) 1usize))
+               (point (+ base whole))
+               (size (+ point (+ 1usize d)))
+               (out (make-buffer size 48u8)))
+          (if neg (buffer-set! out 0usize 45u8) ())
+          (buffer-set! out point 46u8)
+          (if (<= n d)
+              (copy-string-range! out (- size n) q 0usize n)
+              (begin
+                (copy-string-range! out base q 0usize whole)
+                (copy-string-range! out (+ point 1usize) q whole n)))
+          (bytes->string out))))
+
+  ; Exact IEEE-754 binary64 fixed-point formatting with round-half-to-even directly from
+  ; binary mantissa/exponent via BigInt (zero double-rounding; preserves -0.0 sign).
+  (defn f64->fixed ((x F64) (digits I64)) String
+    (let* ((bits (bitcast-f64-u64 x))
+           (neg (!= (shr bits 63u32) 0u64))
+           (exp-bits (bit-and (shr bits 52u32) 2047u64))
+           (frac (bit-and bits 4503599627370495u64))
+           (d (cond
+                ((< digits 0) 0)
+                ((> digits 1024) (raise "RangeError: f64->fixed digits exceeds maximum (1024)"))
+                (else digits))))
+      (cond
+        ((= exp-bits 2047u64) (if (!= frac 0u64) "NaN" (if neg "-inf" "inf")))
+        ((and (= exp-bits 0u64) (= frac 0u64)) (fixed-decimal "0" (as-usize d) neg))
+        (else
+         (let* ((m-u64 (if (= exp-bits 0u64) frac (bit-or frac 4503599627370496u64)))
+                (e2 (if (= exp-bits 0u64) -1074 (- (as-i64 exp-bits) 1075)))
+                (m-big (i64->bigint (as-i64 m-u64)))
+                (p5 (big-pow 5n (as-u32 d)))
+                (shift2 (+ e2 d))
+                (q (if (>= shift2 0)
+                       (big* (big* m-big p5) (big-pow 2n (as-u32 shift2)))
+                       (let* ((num (big* m-big p5))
+                              (den (big-pow 2n (as-u32 (- 0 shift2))))
+                              (q0 (big/ num den))
+                              (r (big% num den))
+                              (r2 (big+ r r)))
+                         (cond
+                           ((> r2 den) (big+ q0 1n))
+                           ((and (= r2 den) (!= (big% q0 2n) 0n)) (big+ q0 1n))
+                           (else q0)))))
+                (qstr (bigint->string q)))
+           (fixed-decimal qstr (as-usize d) neg))))))
+
+  (defn emit-template ((tmpl String) (args (Vec String)) (n USize) (size USize)) String
+    (let ((out (the (Buffer U8) (make-zeroed-buffer size))))
+      (loop ((i 0usize) (arg 0usize) (pos 0usize))
+        (if (= i n)
+            (bytes->string out)
+            (let ((b (string-byte-at tmpl i)))
+              (cond
+                ((and (= b 123u8) (= (string-byte-at tmpl (+ i 1usize)) 125u8))
+                 (recur (+ i 2usize) (+ arg 1usize) (copy-string-bytes! out pos (vec-get args arg))))
+                (else
+                 (buffer-set! out pos b)
+                 (recur (+ i (if (or (= b 123u8) (= b 125u8)) 2usize 1usize)) arg (+ pos 1usize)))))))))
+
+  (defn fmt-template ((tmpl String) (args (Vec String))) String
+    (let ((n (string-byte-len tmpl)) (argc (vec-len args)))
+      (loop ((i 0usize) (chunk 0usize) (arg 0usize) (size 0usize))
+        (if (= i n)
+            (cond
+              ((= chunk 0usize) tmpl)
+              ((and (= n 2usize) (= arg 1usize)) (vec-get args 0usize))
+              (else (emit-template tmpl args n (text-add size (- n chunk)))))
+            (let ((b (string-byte-at tmpl i)))
+              (if (or (= b 123u8) (= b 125u8))
+                  (let* ((next (+ i 1usize))
+                         (second (if (< next n) (string-byte-at tmpl next) 0u8))
+                         (end (+ i 2usize))
+                         (before (text-add size (- i chunk))))
+                    (cond
+                      ((= b second) (recur end end arg (text-add before 1usize)))
+                      ((= b 125u8) (raise "fmt-template: unmatched '}' in template"))
+                      ((!= second 125u8) (raise "fmt-template: unmatched '{' in template"))
+                      ((>= arg argc) (raise "fmt-template: not enough arguments for placeholder"))
+                      (else (recur end end (+ arg 1usize)
+                                   (text-add before (string-byte-len (vec-get args arg)))))))
+                  (recur (+ i 1usize) chunk arg size)))))))
+
+  (defn fmt-bigint ((n BigInt)) String
+    (bigint->string n))
+
+  (defn fmt-kv ((k String) (v String)) String
+    (join-three k "=" v))
+
+  (defn (fmt-vec (T Display)) ((v (Vec T))) String
+    (let ((n (vec-len v)))
+      (if (= n 0usize)
+          "[]"
+          (let ((parts (the (Buffer String) (make-zeroed-buffer n))))
+            (loop ((i 0usize))
+              (if (< i n)
+                  (begin
+                    (buffer-set! parts i (to-string (vec-get v i)))
+                    (recur (+ i 1usize)))
+                  (join-strings parts n ", " "[" "]"))))))))

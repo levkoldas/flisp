@@ -1,0 +1,282 @@
+; Flisp Standard Library — Collections, sorting, HashSet, Deque, BinaryHeap, and StringBuilder
+(module std::collections
+  (import std::protocol (Eq Hash Ord cmp))
+  (import std::map (HashMap hash-map-new hash-map-len hash-map-set! hash-map-has? hash-map-delete! hash-map-keys))
+  (import std::vec (Vec vec-new vec-len vec-get vec-set! vec-push! vec-pop! vec-str-join vec-clear!))
+  (export Node make-Node sum-record-chain insertion-sort-i64! binary-search-i64 binary-search
+          HashSet hash-set-new hash-set-len hash-set-add! hash-set-contains? hash-set-remove! hash-set-values
+          Deque deque-new deque-len deque-empty? deque-clear!
+          deque-push-back! deque-push-front! deque-pop-back! deque-pop-front!
+          deque-peek-front deque-peek-back
+          BinaryHeap heap-new heap-len heap-empty? heap-push! heap-pop! heap-peek heap-clear!
+          StringBuilder sb-new sb-push! sb-push-line! sb-len sb-clear! sb-build)
+
+  (record Node
+    (value I64)
+    (weight I64))
+
+  (defn sum-record-chain ((nodes (ReadSlice Node))) I64
+    (let ((n (length nodes)))
+      (loop ((i 0) (acc 0))
+        (if (< i n)
+            (let ((nd (ref nodes i)))
+              (recur (+ i 1) (+ acc (* (Node-value nd) (Node-weight nd)))))
+            acc))))
+
+  ; In-place insertion sort on a mutable Slice[I64]
+  (defn insertion-sort-i64! ((xs (Slice I64))) Unit
+    (let ((n (length xs)))
+      (loop ((i 1))
+        (if (< i n)
+            (let ((key (ref xs i)))
+              (loop ((j i))
+                (if (and (> j 0) (> (ref xs (- j 1)) key))
+                    (begin
+                      (set! xs j (ref xs (- j 1)))
+                      (recur (- j 1)))
+                    (set! xs j key)))
+              (recur (+ i 1)))
+            ()))))
+
+  ; Binary search on sorted ReadSlice[I64], returns index or -1
+  (defn binary-search-i64 ((xs (ReadSlice I64)) (target I64)) I64
+    (loop ((lo 0) (hi (length xs)))
+      (if (< lo hi)
+          (let* ((mid (+ lo (shr (- hi lo) 1u32)))
+                 (v (ref xs mid)))
+            (cond
+              ((= v target) (as-i64 mid))
+              ((< v target) (recur (+ mid 1) hi))
+              (else (recur lo mid))))
+          -1)))
+
+  ; Generic binary search on any sorted ReadSlice[T] where T: Ord, returns index or -1.
+  (defn (binary-search (T Ord)) ((xs (ReadSlice T)) (target T)) I64
+    (loop ((lo 0usize) (hi (length xs)))
+      (if (< lo hi)
+          (let* ((mid (+ lo (shr (- hi lo) 1u32)))
+                 (c (cmp (ref xs mid) target)))
+            (cond
+              ((= c 0) (as-i64 mid))
+              ((< c 0) (recur (+ mid 1usize) hi))
+              (else (recur lo mid))))
+          -1)))
+
+  ; Generic HashSet backed by HashMap[T, Unit]
+  (deftype HashSet (T) (HashMap T Unit))
+
+  (defn (hash-set-new T) () (HashSet T)
+    (hash-map-new))
+
+  (defn (hash-set-len T) ((s (HashSet T))) USize
+    (hash-map-len s))
+
+  (defn (hash-set-add! (T Eq Hash)) ((s (HashSet T)) (value T)) Unit
+    (hash-map-set! s value ()))
+
+  (defn (hash-set-contains? (T Eq Hash)) ((s (HashSet T)) (value T)) Bool
+    (hash-map-has? s value))
+
+  (defn (hash-set-remove! (T Eq Hash)) ((s (HashSet T)) (value T)) Bool
+    (hash-map-delete! s value))
+
+  (defn (hash-set-values T) ((s (HashSet T))) (Vec T)
+    (hash-map-keys s))
+
+  ; Generic power-of-2 circular ring-buffer Deque (O(1) bitmask wrap-around, zero modulo division).
+  (deftype Deque (T) (DequeStorage T))
+
+  (record (DequeStorage T)
+    (mut data (Buffer T))
+    (mut head USize)
+    (mut len USize))
+
+  (defn (deque-new T) () (Deque T)
+    (make-DequeStorage (the (Buffer T) (make-zeroed-buffer 8)) 0 0))
+
+  (defn (deque-len T) ((d (Deque T))) USize
+    (DequeStorage-len d))
+
+  (defn (deque-empty? T) ((d (Deque T))) Bool
+    (= (DequeStorage-len d) 0))
+
+  (defn (deque-clear! T) ((d (Deque T))) Unit
+    (let* ((buf (DequeStorage-data d))
+           (mask (- (buffer-length buf) 1usize))
+           (head (DequeStorage-head d))
+           (len (DequeStorage-len d)))
+      (loop ((i 0usize))
+        (if (< i len)
+            (begin
+              (buffer-clear! buf (bit-and (+ head i) mask))
+              (recur (+ i 1)))
+            ()))
+      (set-DequeStorage-head! d 0)
+      (set-DequeStorage-len! d 0)))
+
+  (defn (deque-peek-front T) ((d (Deque T))) T
+    (if (= (DequeStorage-len d) 0)
+        (raise "Deque underflow")
+        (buffer-ref (DequeStorage-data d) (DequeStorage-head d))))
+
+  (defn (deque-peek-back T) ((d (Deque T))) T
+    (let ((len (DequeStorage-len d)))
+      (if (= len 0)
+          (raise "Deque underflow")
+          (let* ((buf (DequeStorage-data d))
+                 (mask (- (buffer-length buf) 1usize))
+                 (idx (bit-and (+ (DequeStorage-head d) (- len 1)) mask)))
+            (buffer-ref buf idx)))))
+
+  (defn (deque-grow! T) ((d (Deque T))) Unit
+    (let* ((old (DequeStorage-data d))
+           (cap (buffer-length old))
+           (mask (- cap 1usize))
+           (head (DequeStorage-head d))
+           (len (DequeStorage-len d))
+           (new-cap (if (= cap 0) 8 (* cap 2)))
+           (fresh (the (Buffer T) (make-zeroed-buffer new-cap))))
+      (loop ((i 0usize))
+        (if (< i len)
+            (begin
+              (buffer-set! fresh i (buffer-ref old (bit-and (+ head i) mask)))
+              (recur (+ i 1)))
+            ()))
+      (set-DequeStorage-data! d fresh)
+      (set-DequeStorage-head! d 0)))
+
+  (defn (deque-push-back! T) ((d (Deque T)) (value T)) Unit
+    (let ((cap (buffer-length (DequeStorage-data d)))
+          (len (DequeStorage-len d)))
+      (if (= len cap) (deque-grow! d) ())
+      (let* ((buf (DequeStorage-data d))
+             (mask (- (buffer-length buf) 1usize))
+             (idx (bit-and (+ (DequeStorage-head d) len) mask)))
+        (buffer-set! buf idx value)
+        (set-DequeStorage-len! d (+ len 1)))))
+
+  (defn (deque-push-front! T) ((d (Deque T)) (value T)) Unit
+    (let ((cap (buffer-length (DequeStorage-data d)))
+          (len (DequeStorage-len d)))
+      (if (= len cap) (deque-grow! d) ())
+      (let* ((buf (DequeStorage-data d))
+             (mask (- (buffer-length buf) 1usize))
+             (new-head (bit-and (- (DequeStorage-head d) 1usize) mask)))
+        (buffer-set! buf new-head value)
+        (set-DequeStorage-head! d new-head)
+        (set-DequeStorage-len! d (+ len 1)))))
+
+  (defn (deque-pop-back! T) ((d (Deque T))) T
+    (let ((len (DequeStorage-len d)))
+      (if (= len 0)
+          (raise "Deque underflow")
+          (let* ((buf (DequeStorage-data d))
+                 (mask (- (buffer-length buf) 1usize))
+                 (new-len (- len 1))
+                 (idx (bit-and (+ (DequeStorage-head d) new-len) mask))
+                 (v (buffer-ref buf idx)))
+            (buffer-clear! buf idx)
+            (set-DequeStorage-len! d new-len)
+            v))))
+
+  (defn (deque-pop-front! T) ((d (Deque T))) T
+    (let ((len (DequeStorage-len d)))
+      (if (= len 0)
+          (raise "Deque underflow")
+          (let* ((buf (DequeStorage-data d))
+                 (mask (- (buffer-length buf) 1usize))
+                 (head (DequeStorage-head d))
+                 (v (buffer-ref buf head)))
+            (buffer-clear! buf head)
+            (set-DequeStorage-head! d (bit-and (+ head 1) mask))
+            (set-DequeStorage-len! d (- len 1))
+            v))))
+
+  ; Generic packed Binary Min-Heap (priority queue) using hole-sifting (half the writes of swap-sifting).
+  (deftype BinaryHeap (T) (BinaryHeapStorage T))
+
+  (record (BinaryHeapStorage T)
+    (items (Vec T)))
+
+  (defn (heap-new T) () (BinaryHeap T)
+    (make-BinaryHeapStorage (the (Vec T) (vec-new))))
+
+  (defn (heap-len T) ((h (BinaryHeap T))) USize
+    (vec-len (BinaryHeapStorage-items h)))
+
+  (defn (heap-empty? T) ((h (BinaryHeap T))) Bool
+    (= (vec-len (BinaryHeapStorage-items h)) 0usize))
+
+  (defn (heap-clear! T) ((h (BinaryHeap T))) Unit
+    (vec-clear! (BinaryHeapStorage-items h)))
+
+  (defn (heap-peek T) ((h (BinaryHeap T))) T
+    (let ((v (BinaryHeapStorage-items h)))
+      (if (= (vec-len v) 0usize)
+          (raise "BinaryHeap underflow")
+          (vec-get v 0usize))))
+
+  (defn (heap-push! (T Ord)) ((h (BinaryHeap T)) (value T)) Unit
+    (let ((v (BinaryHeapStorage-items h)))
+      (vec-push! v value)
+      (let ((start (- (vec-len v) 1usize)))
+        (loop ((pos start))
+          (if (= pos 0usize)
+              (vec-set! v 0usize value)
+              (let* ((parent (shr (- pos 1usize) 1u32))
+                     (pv (vec-get v parent)))
+                (if (< (cmp value pv) 0)
+                    (begin
+                      (vec-set! v pos pv)
+                      (recur parent))
+                    (vec-set! v pos value))))))))
+
+  (defn (heap-pop! (T Ord)) ((h (BinaryHeap T))) T
+    (let* ((v (BinaryHeapStorage-items h))
+           (n (vec-len v)))
+      (if (= n 0usize)
+          (raise "BinaryHeap underflow")
+          (let ((top (vec-get v 0usize))
+                (last (vec-pop! v))
+                (rem (- n 1usize)))
+            (if (> rem 0usize)
+                (loop ((pos 0usize))
+                  (let ((left (+ (shl pos 1u32) 1usize)))
+                    (if (>= left rem)
+                        (vec-set! v pos last)
+                        (let* ((right (+ left 1usize))
+                               (lv (vec-get v left))
+                               (best-idx (if (and (< right rem) (< (cmp (vec-get v right) lv) 0))
+                                             right
+                                             left))
+                               (bv (vec-get v best-idx)))
+                          (if (< (cmp bv last) 0)
+                              (begin
+                                (vec-set! v pos bv)
+                                (recur best-idx))
+                              (vec-set! v pos last))))))
+                ())
+            top))))
+
+  ; Linear-time StringBuilder backed by Vec[String]
+  (record StringBuilder
+    (parts (Vec String)))
+
+  (defn sb-new () StringBuilder
+    (make-StringBuilder (the (Vec String) (vec-new))))
+
+  (defn sb-push! ((sb StringBuilder) (s String)) Unit
+    (vec-push! (StringBuilder-parts sb) s))
+
+  (defn sb-push-line! ((sb StringBuilder) (s String)) Unit
+    (vec-push! (StringBuilder-parts sb) s)
+    (vec-push! (StringBuilder-parts sb) "\n"))
+
+  (defn sb-len ((sb StringBuilder)) USize
+    (vec-len (StringBuilder-parts sb)))
+
+  (defn sb-clear! ((sb StringBuilder)) Unit
+    (vec-clear! (StringBuilder-parts sb)))
+
+  (defn sb-build ((sb StringBuilder)) String
+    (vec-str-join (StringBuilder-parts sb) "")))

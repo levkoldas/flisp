@@ -1,0 +1,59 @@
+; Flisp Standard Library — Assertion and unit-testing helpers
+(module std::test
+  (import std::protocol (Eq eq?))
+  (export assert-true assert-false assert-eq-i64 assert-eq-u64 assert-eq-str assert-eq
+          assert-near assert-raises)
+
+  (defn assert-true ((cond Bool) (msg String)) Unit
+    (if cond () (raise (string-concat "assertion failed: " msg))))
+
+  (defn assert-false ((cond Bool) (msg String)) Unit
+    (if cond (raise (string-concat "assertion failed: " msg)) ()))
+
+  (defn assert-eq-i64 ((actual I64) (expected I64) (msg String)) Unit
+    (if (= actual expected)
+        ()
+        (raise (string-concat msg
+                 (string-concat ": expected "
+                   (string-concat (i64->string expected)
+                     (string-concat ", got " (i64->string actual))))))))
+
+  (defn assert-eq-u64 ((actual U64) (expected U64) (msg String)) Unit
+    (if (= actual expected)
+        ()
+        (raise (string-concat msg
+                 (string-concat ": expected "
+                   (string-concat (u64->string expected)
+                     (string-concat ", got " (u64->string actual))))))))
+
+  (defn assert-eq-str ((actual String) (expected String) (msg String)) Unit
+    (if (string=? actual expected)
+        ()
+        (raise (string-concat msg
+                 (string-concat ": expected \""
+                   (string-concat expected
+                     (string-concat "\", got \"" (string-concat actual "\""))))))))
+
+  (defn (assert-eq (T Eq)) ((actual T) (expected T) (msg String)) Unit
+    (if (eq? actual expected)
+        ()
+        (raise (string-concat "equality assertion failed: " msg))))
+
+  (defn assert-near ((actual F64) (expected F64) (eps F64) (msg String)) Unit
+    (let ((diff (fabs (- actual expected))))
+      (if (and (= diff diff) (<= diff eps))
+          ()
+          (raise (string-concat msg
+                   (string-concat ": expected "
+                     (string-concat (f64->string expected)
+                       (string-concat " (+/- "
+                         (string-concat (f64->string eps)
+                           (string-concat "), got " (f64->string actual)))))))))))
+
+  (defn assert-raises ((thunk (Fn () Unit)) (msg String)) Unit
+    (let ((raised (cell false)))
+      (try (thunk)
+        (catch (_ Any) (cell-set! raised true)))
+      (if (cell-get raised)
+          ()
+          (raise (string-concat "expected exception, none raised: " msg))))))

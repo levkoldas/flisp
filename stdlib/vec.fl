@@ -1,0 +1,630 @@
+; Flisp Standard Library — Growable packed vectors with adaptive natural-run TimSort
+(module std::vec
+  (import std::protocol (Ord cmp))
+  (import std::text_internal (join-strings))
+  (export Vec vec-new vec-with-capacity vec-len vec-reserve!
+          vec-get vec-set! vec-take-read-slice!
+          vec-push! vec-pop! vec-insert! vec-remove! vec-swap-remove!
+          vec-reverse! vec-append! vec-clear!
+          vec-sort! vec-sort-by! vec-binary-search
+          vec-i64-sum vec-str-join
+          vec-map vec-filter vec-fold)
+
+  (deftype Vec (T) (VecStorage T))
+
+  (record (VecStorage T)
+    (mut data (Buffer T))
+    (mut len USize))
+
+  (defn (vec-with-capacity T) ((capacity USize)) (Vec T)
+    (make-VecStorage (the (Buffer T) (make-zeroed-buffer capacity)) 0))
+
+  (defn (vec-new T) () (Vec T)
+    (vec-with-capacity 8))
+
+  (defn (vec-len T) ((v (Vec T))) USize
+    (VecStorage-len v))
+
+  (defn (vec-checked-index T) ((v (Vec T)) (i USize)) USize
+    (if (< i (VecStorage-len v)) i (raise "Vec index out of bounds")))
+
+  (defn (vec-get T) ((v (Vec T)) (i USize)) T
+    (buffer-ref (VecStorage-data v) (vec-checked-index v i)))
+
+  (defn (vec-set! T) ((v (Vec T)) (i USize) (value T)) Unit
+    (buffer-set! (VecStorage-data v) (vec-checked-index v i) value))
+
+  ; Transfer ownership of the initialized prefix without copying. The vector
+  ; is empty afterward; reusing it cannot mutate or clear the returned view.
+  (defn (vec-take-read-slice! T) ((v (Vec T))) (ReadSlice T)
+    (let* ((data (VecStorage-data v)) (n (VecStorage-len v)) (view (buffer->read-slice data)))
+      (set-VecStorage-data! v (make-zeroed-buffer 0))
+      (set-VecStorage-len! v 0)
+      (if (= n (length view)) view (subslice view 0 n))))
+
+  ; Ensure capacity >= len + additional without shrinking.
+  (defn (vec-reserve! T) ((v (Vec T)) (additional USize)) Unit
+    (let* ((n (VecStorage-len v))
+           (need (+ n additional))
+           (data (VecStorage-data v))
+           (cap (buffer-length data)))
+      (if (< need n)
+          (raise "OverflowError: vector capacity overflow")
+          (if (<= need cap)
+              ()
+              (let* ((new-cap (loop ((c (if (= cap 0usize) 8usize cap)))
+                                (if (>= c need)
+                                    c
+                                    (let ((doubled (* c 2usize)))
+                                      (if (<= doubled c) need (recur doubled))))))
+                     (next (the (Buffer T) (make-zeroed-buffer new-cap))))
+                (loop ((i 0usize))
+                  (if (< i n)
+                      (begin
+                        (buffer-set! next i (buffer-ref data i))
+                        (recur (+ i 1usize)))
+                      ()))
+                (set-VecStorage-data! v next))))))
+
+  ; Geometric growth gives amortized constant-time push.
+  (defn (vec-grow! T) ((v (Vec T)) (data (Buffer T)) (n USize)) (Buffer T)
+    (let ((next (the (Buffer T) (make-zeroed-buffer (if (= n 0) 8 (* n 2))))))
+      (loop ((i 0))
+        (if (< i n)
+            (begin
+              (buffer-set! next i (buffer-ref data i))
+              (recur (+ i 1)))
+            ()))
+      (set-VecStorage-data! v next)
+      next))
+
+  (defn (vec-push! T) ((v (Vec T)) (value T)) Unit
+    (let* ((n (VecStorage-len v))
+           (data (VecStorage-data v))
+           (dst (if (= n (buffer-length data)) (vec-grow! v data n) data)))
+      (buffer-set! dst n value)
+      (set-VecStorage-len! v (+ n 1))))
+
+  (defn (vec-pop! T) ((v (Vec T))) T
+    (let ((n (VecStorage-len v)))
+      (if (= n 0)
+          (raise "Vec pop on empty vector")
+          (let* ((i (- n 1))
+                 (data (VecStorage-data v))
+                 (value (buffer-ref data i)))
+            (buffer-clear! data i)
+            (set-VecStorage-len! v i)
+            value))))
+
+  (defn (vec-insert! T) ((v (Vec T)) (idx USize) (value T)) Unit
+    (let ((n (VecStorage-len v)))
+      (if (> idx n)
+          (raise "Vec insert index out of bounds")
+          (let* ((data (VecStorage-data v))
+                 (dst (if (= n (buffer-length data)) (vec-grow! v data n) data)))
+            (loop ((i n))
+              (if (> i idx)
+                  (begin
+                    (buffer-set! dst i (buffer-ref dst (- i 1usize)))
+                    (recur (- i 1usize)))
+                  ()))
+            (buffer-set! dst idx value)
+            (set-VecStorage-len! v (+ n 1usize))))))
+
+  (defn (vec-remove! T) ((v (Vec T)) (idx USize)) T
+    (let ((n (VecStorage-len v)))
+      (if (>= idx n)
+          (raise "Vec remove index out of bounds")
+          (let* ((data (VecStorage-data v))
+                 (val (buffer-ref data idx))
+                 (last (- n 1usize)))
+            (loop ((i idx))
+              (if (< i last)
+                  (begin
+                    (buffer-set! data i (buffer-ref data (+ i 1usize)))
+                    (recur (+ i 1usize)))
+                  ()))
+            (buffer-clear! data last)
+            (set-VecStorage-len! v last)
+            val))))
+
+  (defn (vec-swap-remove! T) ((v (Vec T)) (idx USize)) T
+    (let ((n (VecStorage-len v)))
+      (if (>= idx n)
+          (raise "Vec swap-remove index out of bounds")
+          (let* ((data (VecStorage-data v))
+                 (val (buffer-ref data idx))
+                 (last (- n 1usize)))
+            (if (< idx last)
+                (buffer-set! data idx (buffer-ref data last))
+                ())
+            (buffer-clear! data last)
+            (set-VecStorage-len! v last)
+            val))))
+
+  (defn (vec-reverse! T) ((v (Vec T))) Unit
+    (let ((data (VecStorage-data v))
+          (n (VecStorage-len v)))
+      (if (<= n 1usize)
+          ()
+          (loop ((lo 0usize) (hi (- n 1usize)))
+            (if (< lo hi)
+                (let ((tmp (buffer-ref data lo)))
+                  (buffer-set! data lo (buffer-ref data hi))
+                  (buffer-set! data hi tmp)
+                  (recur (+ lo 1usize) (- hi 1usize)))
+                ())))))
+
+  (defn (vec-append! T) ((dst (Vec T)) (src (Vec T))) Unit
+    (let ((sn (VecStorage-len src)))
+      (if (= sn 0usize)
+          ()
+          (begin
+            (vec-reserve! dst sn)
+            (let ((dn (VecStorage-len dst))
+                  (dbuf (VecStorage-data dst))
+                  (sbuf (VecStorage-data src)))
+              (loop ((i 0usize))
+                (if (< i sn)
+                    (begin
+                      (buffer-set! dbuf (+ dn i) (buffer-ref sbuf i))
+                      (recur (+ i 1usize)))
+                    ()))
+              (set-VecStorage-len! dst (+ dn sn)))))))
+
+  (defn (vec-clear! T) ((v (Vec T))) Unit
+    (let ((data (VecStorage-data v))
+          (n (VecStorage-len v)))
+      (loop ((i 0))
+        (if (< i n)
+            (begin
+              (buffer-clear! data i)
+              (recur (+ i 1)))
+            ()))
+      (set-VecStorage-len! v 0)))
+
+  ; --- Adaptive Natural-Run TimSort (stable, O(N) on sorted/reverse/nearly-sorted, O(N log N) worst-case) ---
+
+  (defn (reverse-range! T) ((data (Buffer T)) (lo USize) (hi USize)) Unit
+    (if (<= (- hi lo) 1usize)
+        ()
+        (loop ((a lo) (b (- hi 1usize)))
+          (if (< a b)
+              (let ((tmp (buffer-ref data a)))
+                (buffer-set! data a (buffer-ref data b))
+                (buffer-set! data b tmp)
+                (recur (+ a 1usize) (- b 1usize)))
+              ()))))
+
+  ; Binary insertion sort on [lo, hi) assuming [lo, start) is already sorted.
+  (defn (binary-insertion-sort-by! T)
+      ((data (Buffer T)) (lo USize) (hi USize) (start USize) (cmp-fn (Fn (T T) I64))) Unit
+    (let ((s (if (= start lo) (+ lo 1usize) start)))
+      (loop ((i s))
+        (if (< i hi)
+            (let* ((key (buffer-ref data i))
+                   (pos (loop ((l lo) (r i))
+                          (if (< l r)
+                              (let ((m (+ l (shr (- r l) 1u32))))
+                                (if (> (cmp-fn (buffer-ref data m) key) 0)
+                                    (recur l m)
+                                    (recur (+ m 1usize) r)))
+                              l))))
+              (loop ((j i))
+                (if (> j pos)
+                    (begin
+                      (buffer-set! data j (buffer-ref data (- j 1usize)))
+                      (recur (- j 1usize)))
+                    ()))
+              (buffer-set! data pos key)
+              (recur (+ i 1usize)))
+            ()))))
+
+  ; Detect maximal ascending or strictly descending natural run starting at `lo`.
+  ; Strictly descending runs are reversed in place (strict inequality preserves stability!).
+  (defn (count-run-and-make-ascending! T)
+      ((data (Buffer T)) (lo USize) (hi USize) (cmp-fn (Fn (T T) I64))) USize
+    (if (<= (- hi lo) 1usize)
+        (- hi lo)
+        (if (< (cmp-fn (buffer-ref data (+ lo 1usize)) (buffer-ref data lo)) 0)
+            ; Strictly descending run -> reverse in place
+            (let ((end (loop ((k (+ lo 2usize)))
+                         (if (and (< k hi) (< (cmp-fn (buffer-ref data k) (buffer-ref data (- k 1usize))) 0))
+                             (recur (+ k 1usize))
+                             k))))
+              (reverse-range! data lo end)
+              (- end lo))
+            ; Weakly ascending run
+            (let ((end (loop ((k (+ lo 2usize)))
+                         (if (and (< k hi) (>= (cmp-fn (buffer-ref data k) (buffer-ref data (- k 1usize))) 0))
+                             (recur (+ k 1usize))
+                             k))))
+              (- end lo)))))
+
+  (defn compute-min-run ((n USize)) USize
+    (loop ((cur n) (r 0usize))
+      (if (>= cur 32usize)
+          (recur (shr cur 1u32) (bit-or r (bit-and cur 1usize)))
+          (+ cur r))))
+
+  ; Exponential + binary gallop search in sorted `data[base .. base + len)`:
+  ; `gallop-right` returns smallest k in [0..len] with cmp(data[base + k], key) > 0 (all < k are <= key).
+  (defn (gallop-right T) ((data (Buffer T)) (base USize) (len USize) (key T) (cmp-fn (Fn (T T) I64))) USize
+    (if (= len 0usize)
+        0usize
+        (if (> (cmp-fn (buffer-ref data base) key) 0)
+            0usize
+            (let* ((bounds (loop ((last-ofs 0usize) (ofs 1usize))
+                             (if (and (< ofs len) (<= (cmp-fn (buffer-ref data (+ base ofs)) key) 0))
+                                 (recur ofs (+ (shl ofs 1u32) 1usize))
+                                 (let ((hi (if (< ofs len) ofs len)))
+                                   ; pack (last-ofs + 1) and hi via binary search below
+                                   (loop ((l (+ last-ofs 1usize)) (r hi))
+                                     (if (< l r)
+                                         (let ((m (+ l (shr (- r l) 1u32))))
+                                           (if (> (cmp-fn (buffer-ref data (+ base m)) key) 0)
+                                               (recur l m)
+                                               (recur (+ m 1usize) r)))
+                                         l)))))))
+              bounds))))
+
+  ; `gallop-left` returns smallest k in [0..len] with cmp(data[base + k], key) >= 0 (all < k are < key).
+  (defn (gallop-left T) ((data (Buffer T)) (base USize) (len USize) (key T) (cmp-fn (Fn (T T) I64))) USize
+    (if (= len 0usize)
+        0usize
+        (if (>= (cmp-fn (buffer-ref data base) key) 0)
+            0usize
+            (loop ((last-ofs 0usize) (ofs 1usize))
+              (if (and (< ofs len) (< (cmp-fn (buffer-ref data (+ base ofs)) key) 0))
+                  (recur ofs (+ (shl ofs 1u32) 1usize))
+                  (let ((hi (if (< ofs len) ofs len)))
+                    (loop ((l (+ last-ofs 1usize)) (r hi))
+                      (if (< l r)
+                          (let ((m (+ l (shr (- r l) 1u32))))
+                            (if (>= (cmp-fn (buffer-ref data (+ base m)) key) 0)
+                                (recur l m)
+                                (recur (+ m 1usize) r)))
+                          l))))))))
+
+  ; `gallop-left-rev` searches from the right end of `data[base .. base + len)` for smallest k with
+  ; cmp(data[base + k], key) >= 0 (optimal for suffix trimming & right-to-left merging).
+  (defn (gallop-left-rev T) ((data (Buffer T)) (base USize) (len USize) (key T) (cmp-fn (Fn (T T) I64))) USize
+    (if (= len 0usize)
+        0usize
+        (let ((last (- len 1usize)))
+          (if (< (cmp-fn (buffer-ref data (+ base last)) key) 0)
+              len
+              (loop ((last-ofs 0usize) (ofs 1usize))
+                (if (and (< ofs len) (>= (cmp-fn (buffer-ref data (+ base (- last ofs))) key) 0))
+                    (recur ofs (+ (shl ofs 1u32) 1usize))
+                    (let ((lo (if (< ofs len) (- last ofs) 0usize))
+                          (hi (- last last-ofs)))
+                      (loop ((l lo) (r hi))
+                        (if (< l r)
+                            (let ((m (+ l (shr (- r l) 1u32))))
+                              (if (>= (cmp-fn (buffer-ref data (+ base m)) key) 0)
+                                  (recur l m)
+                                  (recur (+ m 1usize) r)))
+                            l)))))))))
+
+  ; `gallop-right-rev` searches from the right end of `data[base .. base + len)` for smallest k with
+  ; cmp(data[base + k], key) > 0 (all >= k are > key).
+  (defn (gallop-right-rev T) ((data (Buffer T)) (base USize) (len USize) (key T) (cmp-fn (Fn (T T) I64))) USize
+    (if (= len 0usize)
+        0usize
+        (let ((last (- len 1usize)))
+          (if (<= (cmp-fn (buffer-ref data (+ base last)) key) 0)
+              len
+              (loop ((last-ofs 0usize) (ofs 1usize))
+                (if (and (< ofs len) (> (cmp-fn (buffer-ref data (+ base (- last ofs))) key) 0))
+                    (recur ofs (+ (shl ofs 1u32) 1usize))
+                    (let ((lo (if (< ofs len) (- last ofs) 0usize))
+                          (hi (- last last-ofs)))
+                      (loop ((l lo) (r hi))
+                        (if (< l r)
+                            (let ((m (+ l (shr (- r l) 1u32))))
+                              (if (> (cmp-fn (buffer-ref data (+ base m)) key) 0)
+                                  (recur l m)
+                                  (recur (+ m 1usize) r)))
+                            l)))))))))
+
+  ; Merge adjacent sorted runs [lo, mid) and [mid, hi) using TimSort prefix/suffix gallop trimming,
+  ; lazy scratch allocation (sized to min(trimmed_len1, trimmed_len2)), and adaptive galloping mode.
+  (defn (tim-merge-by! T)
+      ((data (Buffer T)) (scratch-cell (Cell (Buffer T))) (min-gallop-cell (Cell USize))
+       (lo USize) (mid USize) (hi USize) (cmp-fn (Fn (T T) I64))) Unit
+    (let* ((len1-0 (- mid lo))
+           (len2-0 (- hi mid))
+           ; Trim leading elements of run1 already <= run2[0]
+           (k (gallop-right data lo len1-0 (buffer-ref data mid) cmp-fn))
+           (lo1 (+ lo k))
+           (len1 (- len1-0 k)))
+      (if (= len1 0usize)
+          ()
+          ; Trim trailing elements of run2 already >= run1[last]
+          (let* ((len2 (gallop-left-rev data mid len2-0 (buffer-ref data (- mid 1usize)) cmp-fn))
+                 (hi1 (+ mid len2)))
+            (if (= len2 0usize)
+                ()
+                (let* ((need (if (<= len1 len2) len1 len2))
+                       (cur-scratch (cell-get scratch-cell))
+                       (scratch (if (>= (buffer-length cur-scratch) need)
+                                    cur-scratch
+                                    (let ((nb (the (Buffer T) (make-zeroed-buffer need))))
+                                      (cell-set! scratch-cell nb)
+                                      nb))))
+                  (if (<= len1 len2)
+                      ; Merge left-to-right copying smaller left run [lo1, mid) into scratch
+                      (begin
+                        (loop ((i 0usize))
+                          (if (< i len1)
+                              (begin (buffer-set! scratch i (buffer-ref data (+ lo1 i))) (recur (+ i 1usize)))
+                              ()))
+                        (loop ((l 0usize) (r mid) (out lo1) (c1 0usize) (c2 0usize) (mg (cell-get min-gallop-cell)))
+                          (if (= l len1)
+                              (cell-set! min-gallop-cell mg)
+                              (if (= r hi1)
+                                  (begin
+                                    (loop ((i l) (o out))
+                                      (if (< i len1)
+                                          (begin (buffer-set! data o (buffer-ref scratch i)) (recur (+ i 1usize) (+ o 1usize)))
+                                          ()))
+                                    (cell-set! min-gallop-cell mg))
+                                  (if (or (>= c1 mg) (>= c2 mg))
+                                      ; Adaptive galloping mode
+                                      (let* ((cnt1 (gallop-right scratch l (- len1 l) (buffer-ref data r) cmp-fn))
+                                             (out1 (loop ((i 0usize))
+                                                     (if (< i cnt1)
+                                                         (begin (buffer-set! data (+ out i) (buffer-ref scratch (+ l i))) (recur (+ i 1usize)))
+                                                         (+ out cnt1))))
+                                             (l1 (+ l cnt1)))
+                                        (if (= l1 len1)
+                                            (cell-set! min-gallop-cell mg)
+                                            (begin
+                                              (buffer-set! data out1 (buffer-ref data r))
+                                              (let* ((r1 (+ r 1usize))
+                                                     (out2 (+ out1 1usize)))
+                                                (if (= r1 hi1)
+                                                    (begin
+                                                      (loop ((i l1) (o out2))
+                                                        (if (< i len1)
+                                                            (begin (buffer-set! data o (buffer-ref scratch i)) (recur (+ i 1usize) (+ o 1usize)))
+                                                            ()))
+                                                      (cell-set! min-gallop-cell mg))
+                                                    (let* ((cnt2 (gallop-left data r1 (- hi1 r1) (buffer-ref scratch l1) cmp-fn))
+                                                           (out3 (loop ((i 0usize))
+                                                                   (if (< i cnt2)
+                                                                       (begin (buffer-set! data (+ out2 i) (buffer-ref data (+ r1 i))) (recur (+ i 1usize)))
+                                                                       (+ out2 cnt2))))
+                                                           (r2 (+ r1 cnt2)))
+                                                      (buffer-set! data out3 (buffer-ref scratch l1))
+                                                      (let ((l2 (+ l1 1usize))
+                                                            (out4 (+ out3 1usize))
+                                                            (good (or (>= cnt1 7usize) (>= cnt2 7usize))))
+                                                        (if good
+                                                            (let ((nmg (if (> mg 1usize) (- mg 1usize) 1usize)))
+                                                              (recur l2 r2 out4 nmg 0usize nmg))
+                                                            (recur l2 r2 out4 0usize 0usize (+ mg 1usize))))))))))
+                                      ; One-pair-at-a-time mode
+                                      (let ((a (buffer-ref scratch l))
+                                            (b (buffer-ref data r)))
+                                        (if (> (cmp-fn a b) 0)
+                                            (begin
+                                              (buffer-set! data out b)
+                                              (recur l (+ r 1usize) (+ out 1usize) 0usize (+ c2 1usize) mg))
+                                            (begin
+                                              (buffer-set! data out a)
+                                              (recur (+ l 1usize) r (+ out 1usize) (+ c1 1usize) 0usize mg)))))))))
+                      ; Merge right-to-left copying smaller right run [mid, hi1) into scratch
+                      (begin
+                        (loop ((i 0usize))
+                          (if (< i len2)
+                              (begin (buffer-set! scratch i (buffer-ref data (+ mid i))) (recur (+ i 1usize)))
+                              ()))
+                        (loop ((l len1) (r len2) (out hi1) (c1 0usize) (c2 0usize) (mg (cell-get min-gallop-cell)))
+                          (if (= r 0usize)
+                              (cell-set! min-gallop-cell mg)
+                              (if (= l 0usize)
+                                  (begin
+                                    (loop ((i r) (o out))
+                                      (if (> i 0usize)
+                                          (begin (buffer-set! data (- o 1usize) (buffer-ref scratch (- i 1usize))) (recur (- i 1usize) (- o 1usize)))
+                                          ()))
+                                    (cell-set! min-gallop-cell mg))
+                                  (if (or (>= c1 mg) (>= c2 mg))
+                                      ; Adaptive galloping mode (right-to-left)
+                                      (let* ((k1 (gallop-right-rev data lo1 l (buffer-ref scratch (- r 1usize)) cmp-fn))
+                                             (cnt1 (- l k1))
+                                             (out1 (loop ((i 0usize))
+                                                     (if (< i cnt1)
+                                                         (begin
+                                                           (buffer-set! data (- (- out 1usize) i) (buffer-ref data (+ lo1 (- (- l 1usize) i))))
+                                                           (recur (+ i 1usize)))
+                                                         (- out cnt1))))
+                                             (l1 k1))
+                                        (if (= l1 0usize)
+                                            (begin
+                                              (loop ((i r) (o out1))
+                                                (if (> i 0usize)
+                                                    (begin (buffer-set! data (- o 1usize) (buffer-ref scratch (- i 1usize))) (recur (- i 1usize) (- o 1usize)))
+                                                    ()))
+                                              (cell-set! min-gallop-cell mg))
+                                            (begin
+                                              (buffer-set! data (- out1 1usize) (buffer-ref scratch (- r 1usize)))
+                                              (let* ((r1 (- r 1usize))
+                                                     (out2 (- out1 1usize)))
+                                                (if (= r1 0usize)
+                                                    (cell-set! min-gallop-cell mg)
+                                                    (let* ((k2 (gallop-left-rev scratch 0usize r1 (buffer-ref data (+ lo1 (- l1 1usize))) cmp-fn))
+                                                           (cnt2 (- r1 k2))
+                                                           (out3 (loop ((i 0usize))
+                                                                   (if (< i cnt2)
+                                                                       (begin
+                                                                         (buffer-set! data (- (- out2 1usize) i) (buffer-ref scratch (- (- r1 1usize) i)))
+                                                                         (recur (+ i 1usize)))
+                                                                       (- out2 cnt2))))
+                                                           (r2 k2))
+                                                      (buffer-set! data (- out3 1usize) (buffer-ref data (+ lo1 (- l1 1usize))))
+                                                      (let ((l2 (- l1 1usize))
+                                                            (out4 (- out3 1usize))
+                                                            (good (or (>= cnt1 7usize) (>= cnt2 7usize))))
+                                                        (if good
+                                                            (let ((nmg (if (> mg 1usize) (- mg 1usize) 1usize)))
+                                                              (recur l2 r2 out4 nmg 0usize nmg))
+                                                            (recur l2 r2 out4 0usize 0usize (+ mg 1usize))))))))))
+                                      ; One-pair-at-a-time mode (right-to-left)
+                                      (let ((a (buffer-ref data (+ lo1 (- l 1usize))))
+                                            (b (buffer-ref scratch (- r 1usize))))
+                                        (if (> (cmp-fn a b) 0)
+                                            (begin
+                                              (buffer-set! data (- out 1usize) a)
+                                              (recur (- l 1usize) r (- out 1usize) (+ c1 1usize) 0usize mg))
+                                            (begin
+                                              (buffer-set! data (- out 1usize) b)
+                                              (recur l (- r 1usize) (- out 1usize) 0usize (+ c2 1usize) mg))))))))))))))))
+
+  (defn (vec-sort-by! T) ((v (Vec T)) (cmp-fn (Fn (T T) I64))) Unit
+    (let ((data (VecStorage-data v))
+          (n (VecStorage-len v)))
+      (cond
+        ((<= n 1usize) ())
+        ((<= n 32usize)
+         (let ((init-run (count-run-and-make-ascending! data 0usize n cmp-fn)))
+           (binary-insertion-sort-by! data 0usize n init-run cmp-fn)))
+        (else
+         (let* ((min-run (compute-min-run n))
+                ; Lazy scratch buffer: zero allocation when data is already sorted or reverse-sorted!
+                (scratch-cell (cell (the (Buffer T) (make-zeroed-buffer 0usize))))
+                (min-gallop-cell (cell 7usize))
+                (run-base (the (Buffer USize) (make-zeroed-buffer 85usize)))
+                (run-len (the (Buffer USize) (make-zeroed-buffer 85usize)))
+                (sp-cell (cell 0usize)))
+           ; Collapse stack maintaining TimSort's Peters-corrected invariant:
+           ; len[k-2] > len[k-1] + len[k] and len[k-1] > len[k] (plus 4-run check len[k-3] > len[k-2] + len[k-1]).
+           (let ((merge-at!
+                   (fn ((idx USize)) Unit
+                     (let* ((sp (cell-get sp-cell))
+                            (b1 (buffer-ref run-base idx))
+                            (l1 (buffer-ref run-len idx))
+                            (b2 (buffer-ref run-base (+ idx 1usize)))
+                            (l2 (buffer-ref run-len (+ idx 1usize))))
+                       (tim-merge-by! data scratch-cell min-gallop-cell b1 b2 (+ b2 l2) cmp-fn)
+                       (buffer-set! run-len idx (+ l1 l2))
+                       (if (= (+ idx 2usize) (- sp 1usize))
+                           (begin
+                             (buffer-set! run-base (+ idx 1usize) (buffer-ref run-base (+ idx 2usize)))
+                             (buffer-set! run-len (+ idx 1usize) (buffer-ref run-len (+ idx 2usize))))
+                           ())
+                       (cell-set! sp-cell (- sp 1usize))))))
+             (loop ((lo 0usize))
+               (if (< lo n)
+                   (let* ((rem (- n lo))
+                          (rlen0 (count-run-and-make-ascending! data lo n cmp-fn))
+                          (rlen (if (< rlen0 min-run)
+                                    (let ((force (if (< rem min-run) rem min-run)))
+                                      (binary-insertion-sort-by! data lo (+ lo force) (+ lo rlen0) cmp-fn)
+                                      force)
+                                    rlen0))
+                          (sp0 (cell-get sp-cell)))
+                     (buffer-set! run-base sp0 lo)
+                     (buffer-set! run-len sp0 rlen)
+                     (cell-set! sp-cell (+ sp0 1usize))
+                     ; Maintain TimSort stack invariants
+                     (loop ()
+                       (let ((sp (cell-get sp-cell)))
+                         (if (<= sp 1usize)
+                             ()
+                             (let ((n1 (- sp 2usize)))
+                               (cond
+                                 ((and (> n1 0usize)
+                                       (<= (buffer-ref run-len (- n1 1usize))
+                                           (+ (buffer-ref run-len n1) (buffer-ref run-len (+ n1 1usize)))))
+                                  (if (< (buffer-ref run-len (- n1 1usize)) (buffer-ref run-len (+ n1 1usize)))
+                                      (merge-at! (- n1 1usize))
+                                      (merge-at! n1))
+                                  (recur))
+                                 ((and (> n1 1usize)
+                                       (<= (buffer-ref run-len (- n1 2usize))
+                                           (+ (buffer-ref run-len (- n1 1usize)) (buffer-ref run-len n1))))
+                                  (if (< (buffer-ref run-len (- n1 1usize)) (buffer-ref run-len (+ n1 1usize)))
+                                      (merge-at! (- n1 1usize))
+                                      (merge-at! n1))
+                                  (recur))
+                                 ((<= (buffer-ref run-len n1) (buffer-ref run-len (+ n1 1usize)))
+                                  (merge-at! n1)
+                                  (recur))
+                                 (else ()))))))
+                     (recur (+ lo rlen)))
+                   ()))
+             ; Final collapse of remaining runs
+             (loop ()
+               (let ((sp (cell-get sp-cell)))
+                 (if (<= sp 1usize)
+                     ()
+                     (let ((n1 (- sp 2usize)))
+                       (if (and (> n1 0usize)
+                                (< (buffer-ref run-len (- n1 1usize)) (buffer-ref run-len (+ n1 1usize))))
+                           (merge-at! (- n1 1usize))
+                           (merge-at! n1))
+                       (recur)))))))))))
+
+  (defn (vec-sort! (T Ord)) ((v (Vec T))) Unit
+    (vec-sort-by! v (fn ((a T) (b T)) I64 (cmp a b))))
+
+  (defn (vec-binary-search (T Ord)) ((v (Vec T)) (target T)) I64
+    (let ((data (VecStorage-data v))
+          (n (VecStorage-len v)))
+      (loop ((lo 0usize) (hi n))
+        (if (< lo hi)
+            (let* ((mid (+ lo (shr (- hi lo) 1u32)))
+                   (c (cmp (buffer-ref data mid) target)))
+              (cond
+                ((= c 0) (as-i64 mid))
+                ((< c 0) (recur (+ mid 1usize) hi))
+                (else (recur lo mid))))
+            -1))))
+
+  (defn vec-i64-sum ((v (Vec I64))) I64
+    (let ((data (VecStorage-data v))
+          (n (VecStorage-len v)))
+      (loop ((i 0) (sum 0))
+        (if (< i n)
+            (recur (+ i 1) (+ sum (buffer-ref data i)))
+            sum))))
+
+  (defn vec-str-join ((v (Vec String)) (sep String)) String
+    (let ((data (VecStorage-data v)) (n (VecStorage-len v)))
+      (cond
+        ((= n 0usize) "")
+        ((= n 1usize) (buffer-ref data 0usize))
+        (else (join-strings data n sep "" "")))))
+
+  (defn (vec-map A B) ((v (Vec A)) (f (Fn (A) B))) (Vec B)
+    (let* ((data (VecStorage-data v))
+           (n (VecStorage-len v))
+           (out (the (Vec B) (vec-with-capacity n))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (begin
+              (vec-push! out (f (buffer-ref data i)))
+              (recur (+ i 1)))
+            out))))
+
+  (defn (vec-filter T) ((v (Vec T)) (pred (Fn (T) Bool))) (Vec T)
+    (let* ((data (VecStorage-data v))
+           (n (VecStorage-len v))
+           (out (the (Vec T) (vec-new))))
+      (loop ((i 0usize))
+        (if (< i n)
+            (let ((item (buffer-ref data i)))
+              (if (pred item) (vec-push! out item) ())
+              (recur (+ i 1)))
+            out))))
+
+  (defn (vec-fold T Acc) ((v (Vec T)) (init Acc) (f (Fn (Acc T) Acc))) Acc
+    (let ((data (VecStorage-data v))
+          (n (VecStorage-len v)))
+      (loop ((i 0usize) (acc init))
+        (if (< i n)
+            (recur (+ i 1) (f acc (buffer-ref data i)))
+            acc)))))
