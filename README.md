@@ -54,15 +54,15 @@ Flisp compiles every source file, REPL entry, and runtime `eval` form through on
         │                       sites and higher-order callback specialization
         ▼
   6. SSA Optimization           SCCP, GVN, LICM, SROA, inlining, bounds-check
-        │                       elimination (BCE), 2x unrolling, SIMD idiom recognition,
+        │                       elimination (BCE), costed unrolling, SIMD planning,
         │                       interprocedural effect refinement, DCE
         ▼
   7. Native / WasmGC Codegen    Loop-aware linear-scan regalloc, loop rotation,
-     & Private Linking          SSE2 / NEON / Wasm v128 SIMD, DWARF v4 & Win64 SEH,
+     & Private Linking          AVX-512 / AVX2 / SSE2 / NEON / Wasm v128 SIMD, DWARF v4 & Win64 SEH,
                                 .flpkg/.fli separate compilation & link-time GC
 ```
 
-- **Vectorized Allocation-Free Kernels**: Counted loops over `(ReadSlice T)` / `(Slice T)` undergo bounds-check elimination, effect refinement, and SIMD lowering (SSE2 on x86-64, 4×-unrolled NEON on AArch64, `v128` on WasmGC), matching or beating `gcc -O3` on packed reductions, scans, and affine transforms.
+- **Vectorized Allocation-Free Kernels**: Counted loops over `(ReadSlice T)` / `(Slice T)` undergo bounds-check elimination, effect refinement, and SIMD lowering (AVX-512 and AVX2 with an SSE2 baseline on x86-64, 4×-unrolled NEON on AArch64, `v128` on WasmGC) for eligible reductions, scans, and affine transforms.
 - **Private calls**: Known nonescaping closures can pass their captures directly. Native calls use up to eight argument words in registers on Linux x86-64, six on Windows x86-64, and twelve on AArch64. WasmGC specializes typed calls and shares adapters.
 - **Separate Compilation & Private Linking**: `flisp compile` emits SHA-256-verified `.flpkg` objects and `.fli` compiler interfaces (including exported `deftype` functions and concrete `defimpl`s). `flisp link` combines `.flpkg` files in any order without reading sources, performing transitive layout-contract verification and link-time dead-code elimination.
 - **Compiled Runtime `eval`**: Dynamic `eval` invokes the full optimizing compiler to emit position-independent `FLJX` W^X machine-code images on native targets or dynamically instantiated WasmGC modules on `wasm32`.
@@ -78,11 +78,11 @@ Flisp's memory system is designed so GC pauses stay local, short, and completely
 
 - **Per-Isolate Private Heaps**: Each worker isolate owns an independent heap with hardware TLS allocator state (`fs:` on Linux x86-64, `TlsAlloc`/`gs:` on Windows, `tpidr_el0` on Linux AArch64). Collections stop only that single isolate — other workers keep running without cross-thread GC synchronization.
 - **Sticky-Immix Generational Collector**:
-  - **Bump-Pointer Nursery**: O(1) allocation for short-lived objects with minor evacuating cycles.
+  - **Bump-Pointer Nursery**: O(1) allocation for short-lived objects with minor evacuating cycles. The hosted nursery adapts to sustained survivor pressure.
   - **Immix Mature Space**: Mark-region space built from **32 KB blocks** divided into **256 × 128-byte lines** with out-of-line mark bitmaps (Blackburn & McKinley, PLDI 2008). Bump-allocates into contiguous unmarked line holes, allocates overflow blocks on demand, and performs opportunistic evacuation/compaction on fragmented blocks during major collections.
   - **Large-Object Space (LOS)**: Non-moving allocations for bulky buffers; pointer-free numeric payloads are never scanned.
-  - **Precise Bitmap Tracing & Root Maps**: Multi-word pointer bitmaps (1 word per 64 fields) and exact compiler safepoint root maps ensure scalars are never treated as pointers and dead stack slots never retain garbage.
-  - **GC-Stable Identity Hashing**: `identity-hash` caches an opaque hash in object headers across relocations without exposing memory addresses.
+  - **Precise Bitmap Tracing & Root Maps**: Compact hosted shapes, multi-word pointer bitmaps and exact compiler safepoint root maps ensure scalars are never treated as pointers and dead stack slots never retain garbage.
+  - **GC-Stable Identity Hashing**: `identity-hash` preserves an opaque hash across relocations without exposing memory addresses.
   - **Ephemeron Support**: Hayes (1997) ephemeron tracing in the hosted runtime cleanly collects cyclic captured continuations.
 - **Region-Checked `with-scratch` Arenas**: Stack-disciplined O(1) bump storage for pointer-free temporary buffers, statically guaranteed by the type system never to escape, box, or outlive their scope.
 - **WebAssembly GC Target**: On `wasm32`, Flisp types map directly onto native WasmGC `struct` and `array` heap types with `WeakMap` identity hashing.
@@ -97,8 +97,8 @@ Flisp compiles to four first-class standalone targets with full language, stdlib
 
 | Target (`--target`) | Output Format | SIMD & Debug | Runtime |
 | --- | --- | --- | --- |
-| `x86_64-linux` | Static ELF64 (NX stack) | SSE2 kernels & `v4-*`, DWARF v4 + `.debug_frame` | Zero-libc Linux syscalls, `fs:` TLS Sticky-Immix GC, `CLONE_SETTLS` OS-thread isolates, `FLJX` W^X `eval` |
-| `x86_64-windows` | ASLR PE32+ | SSE2 kernels & `v4-*`, sorted `.pdata`/`.xdata` SEH unwind + DWARF v4 | `KERNEL32`/`BCRYPT`/`WS2_32` imports, `VirtualAlloc` + `gs:` TLS Sticky-Immix GC, `CreateThread` isolates, `FLJX` W^X `eval` |
+| `x86_64-linux` | Static ELF64 (NX stack) | AVX-512 / AVX2 / SSE2 kernels & `v4-*`, DWARF v4 + `.debug_frame` | Zero-libc Linux syscalls, `fs:` TLS Sticky-Immix GC, `CLONE_SETTLS` OS-thread isolates, `FLJX` W^X `eval` |
+| `x86_64-windows` | ASLR PE32+ | AVX-512 / AVX2 / SSE2 kernels & `v4-*`, sorted `.pdata`/`.xdata` SEH unwind + DWARF v4 | `KERNEL32`/`BCRYPT`/`WS2_32` imports, `VirtualAlloc` + `gs:` TLS Sticky-Immix GC, `CreateThread` isolates, `FLJX` W^X `eval` |
 | `aarch64-linux` | Static ELF64 (`EM_AARCH64`) | 4×-unrolled NEON kernels, `ldp`/`madd`/`fmla.2d`, DWARF v4 + `.debug_frame` | Zero-libc `svc #0` Linux syscalls, `tpidr_el0` TLS Sticky-Immix GC, `CLONE_SETTLS` isolates, `FLJX` W^X `eval` |
 | `wasm32` | WebAssembly GC (`.wasm`) | `v128` SIMD, `try_table` exceptions, `return_call_ref` tail calls, Wasm DWARF | Native WasmGC structs/arrays, `node:worker_threads` + `SharedArrayBuffer` channels, dynamic WasmGC `eval`, Node.js host |
 
@@ -159,7 +159,7 @@ See [docs/toolchain-and-targets.md](docs/toolchain-and-targets.md) for the compl
 ### Packed Zero-Allocation Loops & Scoped Scratch Memory
 
 ```lisp
-; Lowers to an unboxed, bounds-check-free SIMD loop (SSE2 / NEON / Wasm v128)
+; Lowers to an unboxed, bounds-check-free SIMD loop (AVX-512, AVX2 or SSE2 / NEON / Wasm v128)
 (defn sum-u64 ((xs (ReadSlice U64))) U64
   (let ((n (length xs)))
     (loop ((i 0) (acc 0))
@@ -238,7 +238,7 @@ See [docs/toolchain-and-targets.md](docs/toolchain-and-targets.md) for the compl
 
 ### Build the Toolchain
 
-Requires Rust (edition 2024). No external crates or LLVM are required:
+Requires Rust 1.98 or newer (edition 2024). No external crates or LLVM are required:
 
 ```bash
 cargo build --release
@@ -271,6 +271,9 @@ cargo run --release -- repl -I stdlib
 
 # Run the paired Flisp vs. C -O3 smoke benchmark
 cargo run --release -- bench --smoke
+
+# Compare original and optimized applications against safe Rust with GC and live-set statistics
+cargo run --release -- bench --applications
 
 # Run the full compiler, runtime, stdlib, and cross-target test suite
 cargo test --workspace

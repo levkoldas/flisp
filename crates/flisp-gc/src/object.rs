@@ -38,6 +38,14 @@ impl HeapRef {
         unsafe { *(self.0 as *mut u64) = h }
     }
 
+    #[inline]
+    pub unsafe fn seal_utf8_buffer(self) {
+        let header = unsafe { self.read_header() };
+        assert_eq!(header_desc_id(header), BuiltInDescs::BUF_U8);
+        let descriptor = u64::from(BuiltInDescs::STRING.0) << 32;
+        unsafe { self.write_header((header & u64::from(u32::MAX)) | descriptor) };
+    }
+
     /// Read the variable-length element count stored at payload offset 0 for variable-size objects.
     #[inline]
     pub unsafe fn read_var_len(self) -> usize {
@@ -171,15 +179,23 @@ impl BuiltInDescs {
     pub const NATIVE_CLOSURE: DescId = DescId(31);
     /// Native 24-byte `Any` box: `[header | type_tag: u64 | payload: u64]`.
     pub const NATIVE_ANY_BOX: DescId = DescId(32);
-    /// Native record: `[header | word_count | fields... | bitmap...]`.
     pub const NATIVE_RECORD: DescId = DescId(33);
-    /// Native variant: `[header | word_count | tag | fields... | bitmap...]`.
     pub const NATIVE_SUM: DescId = DescId(34);
     pub const BUF_PACKED16: DescId = DescId(35);
     pub const BUF_PACKED32: DescId = DescId(36);
     /// Native GC-managed slice: `[header | len | data_ptr | owner | byte_offset | stride]`.
     pub const NATIVE_SLICE: DescId = DescId(37);
     pub const FIRST_USER: u32 = 40;
+
+    pub const fn packed_stride(desc: DescId) -> Option<usize> {
+        match desc {
+            Self::STRING | Self::BUF_U8 => Some(1),
+            Self::BUF_PACKED16 => Some(2),
+            Self::BUF_PACKED32 => Some(4),
+            Self::BUF_REF | Self::BUF_I64 | Self::BUF_U64 | Self::BUF_F64 => Some(8),
+            _ => None,
+        }
+    }
 
     pub fn builtin_table() -> Vec<TypeDescriptor> {
         let mut table = Vec::with_capacity(Self::FIRST_USER as usize);
@@ -406,13 +422,11 @@ impl BuiltInDescs {
         nat_box.compute_fingerprint();
         table.push(nat_box);
 
-        // Record pointers are identified by its trailing bitmap.
         let mut nat_rec = mk_var(Self::NATIVE_RECORD, "NativeRecord", ObjectKind::Record, 8, false, false, false);
         nat_rec.is_pointer_free = false;
         nat_rec.compute_fingerprint();
         table.push(nat_rec);
 
-        // Variant pointers are identified by its active payload's bitmap.
         let mut nat_sum = mk_var(Self::NATIVE_SUM, "NativeSum", ObjectKind::Sum, 8, false, false, false);
         nat_sum.is_pointer_free = false;
         nat_sum.compute_fingerprint();

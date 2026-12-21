@@ -189,7 +189,7 @@ impl PrivateLinker {
             Aarch64(Aarch64LinuxRuntime),
             Windows(WindowsRuntime),
         }
-        let (mut code, runtime) = match (managed.is_some(), config.target) {
+        let (mut code, mut runtime) = match (managed.is_some(), config.target) {
             (true, TargetTriple::LinuxX86_64) => {
                 let (code, rt) = start_linux_text();
                 (code, Some(LinkedRuntime::Linux(rt)))
@@ -497,7 +497,7 @@ impl PrivateLinker {
                     win_global_patches.push((module.code_base + site, offset));
                 }
             }
-            match &runtime {
+            match &mut runtime {
                 Some(LinkedRuntime::Linux(rt)) => {
                     link_native_data(module, &mut code, &mut rodata, rodata_address, rt)?;
                 }
@@ -635,6 +635,7 @@ fn link_native_data(
         let site = reloc.offset as usize;
         let (prefix, suffix) = match reloc.target {
             NativeReference::Constant(_) => (3, 4),
+            NativeReference::RuntimeHelper(crate::x86_64::cpu::CPU_SLOT) => (2, 4),
             NativeReference::RuntimeHelper(_) => (1, 4),
             NativeReference::TypeTag(_) => (2, 8),
         };
@@ -702,7 +703,7 @@ fn link_windows_native_data(
     module: &Module<'_>,
     code: &mut [u8],
     rodata: &mut Vec<u8>,
-    runtime: &WindowsRuntime,
+    runtime: &mut WindowsRuntime,
     dir64_offsets: &mut Vec<usize>,
     const_patches: &mut Vec<(usize, usize)>,
 ) -> Result<(), String> {
@@ -729,6 +730,7 @@ fn link_windows_native_data(
         let site = reloc.offset as usize;
         let (prefix, suffix) = match reloc.target {
             NativeReference::Constant(_) => (3, 4),
+            NativeReference::RuntimeHelper(crate::x86_64::cpu::CPU_SLOT) => (2, 4),
             NativeReference::RuntimeHelper(_) => (1, 4),
             NativeReference::TypeTag(_) => (2, 8),
         };

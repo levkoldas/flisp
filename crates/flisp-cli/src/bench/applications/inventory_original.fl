@@ -1,0 +1,48 @@
+(data Inventory Empty (Branch U64 Inventory Inventory))
+
+(defn total ((tree Inventory)) U64
+  (match tree
+    (Empty 0u64)
+    ((Branch units left right) units)))
+
+(defn receive ((tree Inventory) (span USize) (sku USize) (amount U64)) Inventory
+  (let ((half (/ span 2usize)))
+    (match tree
+      (Empty
+        (cond
+          ((= half 0usize) (Branch amount Empty Empty))
+          ((< sku half) (Branch amount (receive Empty half sku amount) Empty))
+          (else (Branch amount Empty (receive Empty half (- sku half) amount)))))
+      ((Branch units left right)
+        (cond
+          ((= half 0usize) (Branch (+ units amount) left right))
+          ((< sku half) (Branch (+ units amount) (receive left half sku amount) right))
+          (else (Branch (+ units amount) left (receive right half (- sku half) amount))))))))
+
+(defn prefix ((tree Inventory) (span USize) (end USize)) U64
+  (match tree
+    (Empty 0u64)
+    ((Branch units left right)
+      (let ((half (/ span 2usize)))
+        (cond
+          ((= end 0usize) 0u64)
+          ((= end span) units)
+          ((<= end half) (prefix left half end))
+          (else (+ (total left) (prefix right half (- end half)))))))))
+
+(defn workload ((n USize)) U64
+  (let ((versions (make-buffer 64usize Empty)))
+    (loop ((i 0usize) (current Empty) (digest 0u64))
+      (if (= i n)
+          (begin
+            (checkpoint)
+            (loop ((j 0usize) (acc digest))
+              (if (= j 64usize) acc
+                  (recur (+ j 1) (mix acc (total (buffer-ref versions j)))))))
+          (let* ((sku (% (+ (* 739usize i) 29usize) 1024usize))
+                 (amount (as-u64 (+ 1usize (% i 31usize))))
+                 (next (receive current 1024usize sku amount))
+                 (prior (buffer-ref versions (% (+ i 19usize) 64usize)))
+                 (end (% (* i 83usize) 1025usize)))
+            (buffer-set! versions (% i 64usize) next)
+            (recur (+ i 1) next (mix digest (prefix prior 1024usize end))))))))

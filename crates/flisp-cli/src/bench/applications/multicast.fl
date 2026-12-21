@@ -1,0 +1,52 @@
+(record Message (sequence U64) (payload U64))
+
+(defn queue-count () USize 64usize)
+(defn flush-period () USize 4usize)
+(defn delivery-window () USize (* (queue-count) (flush-period)))
+
+(defn enqueue! ((links (Buffer U16)) (messages (Buffer Message)) (slot USize) (index USize) (message Message)) Unit
+  (buffer-set! messages index message)
+  (buffer-set! messages (+ index 1usize) message)
+  (buffer-set! messages (+ index 2usize) message)
+  (let ((node (+ (queue-count) index))
+        (second (% (+ slot 13usize) (queue-count)))
+        (third (% (+ slot 39usize) (queue-count))))
+    (buffer-set! links node (buffer-ref links slot))
+    (buffer-set! links (+ node 1usize) (buffer-ref links second))
+    (buffer-set! links (+ node 2usize) (buffer-ref links third))
+    (buffer-set! links slot (as-u16 node))
+    (buffer-set! links second (as-u16 (+ node 1usize)))
+    (buffer-set! links third (as-u16 (+ node 2usize)))))
+
+(defn flush! ((links (Buffer U16)) (messages (Buffer Message)) (slot USize) (digest U64)) U64
+  (let ((head (as-usize (buffer-ref links slot))))
+    (buffer-set! links slot 0u16)
+    (loop ((node head) (acc (mix digest (as-u64 slot))))
+      (if (= node 0usize) acc
+          (let* ((next (as-usize (buffer-ref links node)))
+                 (index (- node (queue-count)))
+                 (message (buffer-ref messages index)))
+            (buffer-clear! messages index)
+            (recur next (mix (mix acc (Message-sequence message)) (Message-payload message))))))))
+
+(defn workload ((n USize)) U64
+  (let* ((capacity (* 3usize (if (< n (delivery-window)) n (delivery-window))))
+         (links (the (Buffer U16) (make-zeroed-buffer (+ (queue-count) capacity))))
+         (messages (the (Buffer Message) (make-zeroed-buffer capacity))))
+    (loop ((i 0usize) (digest 0u64) (state 19u64))
+      (if (= i n)
+          (begin
+            (checkpoint)
+            (loop ((slot 0usize) (acc digest))
+              (if (= slot (queue-count)) acc
+                  (recur (+ slot 1usize) (flush! links messages slot acc)))))
+          (let* ((next (mix state (as-u64 i)))
+                 (slot (as-usize (bit-and (shr next 32u32) 63u64)))
+                 (message (make-Message (as-u64 i) next))
+                 (index (* 3usize (% i (delivery-window)))))
+            (enqueue! links messages slot index message)
+            (recur (+ i 1usize)
+                   (if (= (% (+ i 1usize) (flush-period)) 0usize)
+                       (flush! links messages (% (/ i (flush-period)) (queue-count)) digest)
+                       digest)
+                   next))))))

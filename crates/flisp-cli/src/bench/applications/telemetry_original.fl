@@ -1,0 +1,40 @@
+(import std::codecs (hex-decode))
+(import std::string (string-split string-to-lower))
+(import std::vec (vec-get))
+
+(record Reading (id U64) (sensor String) (payload (Buffer U8)))
+
+(defn decode ((line String)) Reading
+  (let ((fields (string-split line "|")))
+    (make-Reading (as-u64 (string->i64 (vec-get fields 0)))
+                  (string-to-lower (vec-get fields 1))
+                  (hex-decode (vec-get fields 2)))))
+
+(defn summarize ((row Reading) (digest U64)) U64
+  (let* ((name (Reading-sensor row))
+         (payload (Reading-payload row))
+         (key (loop ((i 0usize) (acc (mix digest (Reading-id row))))
+                (if (= i (string-byte-len name)) acc
+                    (recur (+ i 1) (mix acc (as-u64 (string-byte-at name i))))))))
+    (loop ((i 0usize) (acc key))
+      (if (= i (buffer-length payload)) acc
+          (recur (+ i 1) (mix acc (as-u64 (buffer-ref payload i))))))))
+
+(defn workload ((n USize)) U64
+  (let ((batch (the (Buffer Reading) (make-zeroed-buffer 64usize))))
+    (loop ((i 0usize) (used 0usize) (digest 0u64))
+      (if (= i n) digest
+          (let* ((suffix (if (= (% i 3usize) 0usize)
+                             "|Boiler-A|010020FDFEff"
+                             "|InfraRed|0912ae82C02104B0"))
+                 (row (decode (string-concat (i64->string (as-i64 i)) suffix)))
+                 (end (+ used 1)))
+            (buffer-set! batch used row)
+            (if (or (= end 64usize) (= (+ i 1) n))
+                (begin
+                  (if (= (+ i 1) n) (checkpoint) ())
+                  (recur (+ i 1) 0usize
+                    (loop ((j 0usize) (acc digest))
+                      (if (= j end) acc
+                          (recur (+ j 1) (summarize (buffer-ref batch j) acc))))))
+                (recur (+ i 1) end digest)))))))

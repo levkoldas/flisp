@@ -1433,9 +1433,8 @@ fn is_inline_lowered_intrinsic(op: Intrinsic, target: TargetTriple) -> bool {
         Intrinsic::CheckedAdd
             | Intrinsic::CheckedSub
             | Intrinsic::CheckedMul
-            | Intrinsic::ReduceOrdered
-            | Intrinsic::ReduceFast
-    ) || (op == Intrinsic::V4F64Fma && target != TargetTriple::LinuxAarch64)
+    ) || (target == TargetTriple::Wasm32 && matches!(op, Intrinsic::ReduceOrdered | Intrinsic::ReduceFast))
+        || (op == Intrinsic::V4F64Fma && target != TargetTriple::LinuxAarch64)
         || (target != TargetTriple::Wasm32 && matches!(op, Intrinsic::SliceCopy | Intrinsic::SliceFill))
 }
 
@@ -2220,7 +2219,7 @@ fn rewrite_expr(
                 *expr = lower_slice_copy(dst_expr, src_expr, expr.is_tail, span, origin, syms, next_bid);
                 return;
             }
-            if matches!(*op, Intrinsic::ReduceOrdered | Intrinsic::ReduceFast) && !args.is_empty() {
+            if target == TargetTriple::Wasm32 && matches!(*op, Intrinsic::ReduceOrdered | Intrinsic::ReduceFast) {
                 let taken = std::mem::take(args);
                 let res_ty = expr.ty.clone();
                 *expr = lower_reduce(taken, res_ty, expr.is_tail, span, origin, syms, next_bid);

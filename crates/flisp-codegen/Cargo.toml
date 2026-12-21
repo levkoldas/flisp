@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+flisp-gc = { path = "../flisp-gc" }
 flisp-common = { path = "../flisp-common" }
 flisp-syntax = { path = "../flisp-syntax" }
 flisp-ir = { path = "../flisp-ir" }

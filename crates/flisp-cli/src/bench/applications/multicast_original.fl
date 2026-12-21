@@ -1,0 +1,35 @@
+(record Message (sequence U64) (payload U64))
+(data Inbox Pending (Delivery Message Inbox))
+
+(defn enqueue! ((queues (Buffer Inbox)) (slot USize) (message Message)) Unit
+  (buffer-set! queues slot (Delivery message (buffer-ref queues slot))))
+
+(defn flush! ((queues (Buffer Inbox)) (slot USize) (digest U64)) U64
+  (let ((head (buffer-ref queues slot)))
+    (buffer-set! queues slot Pending)
+    (loop ((queue head) (acc (mix digest (as-u64 slot))))
+      (match queue
+        (Pending acc)
+        ((Delivery message rest)
+          (recur rest (mix (mix acc (Message-sequence message)) (Message-payload message))))))))
+
+(defn workload ((n USize)) U64
+  (let ((queues (make-buffer 64usize Pending)))
+    (loop ((i 0usize) (digest 0u64) (state 19u64))
+      (if (= i n)
+          (begin
+            (checkpoint)
+            (loop ((slot 0usize) (acc digest))
+              (if (= slot 64usize) acc
+                  (recur (+ slot 1) (flush! queues slot acc)))))
+          (let* ((next (mix state (as-u64 i)))
+                 (slot (as-usize (bit-and (shr next 32u32) 63u64)))
+                 (message (make-Message (as-u64 i) next)))
+            (enqueue! queues slot message)
+            (enqueue! queues (% (+ slot 13usize) 64usize) message)
+            (enqueue! queues (% (+ slot 39usize) 64usize) message)
+            (recur (+ i 1)
+                   (if (= (% i 4usize) 3usize)
+                       (flush! queues (% (/ i 4usize) 64usize) digest)
+                       digest)
+                   next))))))

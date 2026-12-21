@@ -1,0 +1,93 @@
+(record Stock (a U64) (ab U64) (abc U64) (units U64))
+(record (Branch T) (units U64) (a T) (b T) (c T) (d T))
+(deftype Inventory () (Branch (Branch (Branch (Branch Stock)))))
+
+(defn (vacant T) ((node T)) (Branch T)
+  (make-Branch 0u64 node node node node))
+
+(defn empty-inventory () Inventory
+  (let ((stock (make-Stock 0u64 0u64 0u64 0u64)))
+    (vacant (vacant (vacant (vacant stock))))))
+
+(defn (child T) ((node (Branch T)) (slot USize)) T
+  (cond
+    ((= slot 0usize) (Branch-a node))
+    ((= slot 1usize) (Branch-b node))
+    ((= slot 2usize) (Branch-c node))
+    (else (Branch-d node))))
+
+(defn (replace-child T) ((node (Branch T)) (slot USize) (next T) (amount U64)) (Branch T)
+  (let ((updated (+ (Branch-units node) amount))
+        (a (Branch-a node)) (b (Branch-b node)) (c (Branch-c node)) (d (Branch-d node)))
+    (cond
+      ((= slot 0usize) (make-Branch updated next b c d))
+      ((= slot 1usize) (make-Branch updated a next c d))
+      ((= slot 2usize) (make-Branch updated a b next d))
+      (else (make-Branch updated a b c next)))))
+
+(defn restock ((node Stock) (slot USize) (amount U64)) Stock
+  (make-Stock (+ (Stock-a node) (if (= slot 0usize) amount 0u64))
+              (+ (Stock-ab node) (if (< slot 2usize) amount 0u64))
+              (+ (Stock-abc node) (if (< slot 3usize) amount 0u64))
+              (+ (Stock-units node) amount)))
+
+(defn receive ((tree Inventory) (sku USize) (amount U64)) Inventory
+  (let* ((i (shr sku 8u32)) (j (bit-and (shr sku 6u32) 3usize))
+         (k (bit-and (shr sku 4u32) 3usize)) (l (bit-and (shr sku 2u32) 3usize))
+         (region (child tree i)) (section (child region j)) (group (child section k))
+         (stock (restock (child group l) (bit-and sku 3usize) amount))
+         (next-group (replace-child group l stock amount))
+         (next-section (replace-child section k next-group amount))
+         (next-region (replace-child region j next-section amount)))
+    (replace-child tree i next-region amount)))
+
+(defn (units-before T) ((node (Branch (Branch T))) (slot USize)) U64
+  (cond
+    ((= slot 0usize) 0u64)
+    ((= slot 1usize) (Branch-units (Branch-a node)))
+    ((= slot 2usize) (+ (Branch-units (Branch-a node)) (Branch-units (Branch-b node))))
+    (else (- (Branch-units node) (Branch-units (Branch-d node))))))
+
+(defn stock-prefix ((node Stock) (slot USize)) U64
+  (cond
+    ((= slot 0usize) 0u64)
+    ((= slot 1usize) (Stock-a node))
+    ((= slot 2usize) (Stock-ab node))
+    (else (Stock-abc node))))
+
+(defn group-prefix ((group (Branch Stock)) (end USize)) U64
+  (let ((slot (bit-and end 3usize))
+        (a (Branch-a group)) (b (Branch-b group)) (c (Branch-c group)) (d (Branch-d group)))
+    (cond
+      ((< end 4usize) (stock-prefix a slot))
+      ((< end 8usize) (+ (Stock-units a) (stock-prefix b slot)))
+      ((< end 12usize) (+ (+ (Stock-units a) (Stock-units b)) (stock-prefix c slot)))
+      (else (+ (- (Branch-units group) (Stock-units d)) (stock-prefix d slot))))))
+
+(defn prefix ((tree Inventory) (end USize)) U64
+  (cond
+    ((= end 0usize) 0u64)
+    ((= end 1024usize) (Branch-units tree))
+    (else
+      (let* ((i (shr end 8u32)) (j (bit-and (shr end 6u32) 3usize))
+             (k (bit-and (shr end 4u32) 3usize))
+             (region (child tree i)) (section (child region j)) (group (child section k)))
+        (+ (+ (units-before tree i) (units-before region j))
+           (+ (units-before section k) (group-prefix group (bit-and end 15usize))))))))
+
+(defn workload ((n USize)) U64
+  (let* ((empty (empty-inventory)) (versions (make-buffer 64usize empty)))
+    (loop ((i 0usize) (current empty) (digest 0u64))
+      (if (= i n)
+          (begin
+            (checkpoint)
+            (loop ((j 0usize) (acc digest))
+              (if (= j 64usize) acc
+                  (recur (+ j 1) (mix acc (Branch-units (buffer-ref versions j)))))))
+          (let* ((sku (% (+ (* 739usize i) 29usize) 1024usize))
+                 (amount (as-u64 (+ 1usize (% i 31usize))))
+                 (next (receive current sku amount))
+                 (prior (buffer-ref versions (% (+ i 19usize) 64usize)))
+                 (end (% (* i 83usize) 1025usize)))
+            (buffer-set! versions (% i 64usize) next)
+            (recur (+ i 1) next (mix digest (prefix prior end))))))))

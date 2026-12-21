@@ -324,6 +324,41 @@ pub enum SsaConst {
     NullRef,
 }
 
+pub fn wrapped_int(bits: u64, width: IntWidth) -> SsaConst {
+    let shift = 64 - width.bits();
+    let bits = bits << shift;
+    if width.is_signed() {
+        SsaConst::Int((bits as i64) >> shift, width)
+    } else {
+        SsaConst::UInt(bits >> shift, width)
+    }
+}
+
+pub fn fold_int_binary(op: Intrinsic, x: u64, y: u64, width: IntWidth) -> Option<SsaConst> {
+    let bits = match op {
+        Intrinsic::IntAdd => x.wrapping_add(y),
+        Intrinsic::IntSub => x.wrapping_sub(y),
+        Intrinsic::IntMul => x.wrapping_mul(y),
+        Intrinsic::BitAnd => x & y,
+        Intrinsic::BitOr => x | y,
+        Intrinsic::BitXor => x ^ y,
+        Intrinsic::Eq => return Some(SsaConst::Bool(x == y)),
+        Intrinsic::Ne => return Some(SsaConst::Bool(x != y)),
+        Intrinsic::Lt | Intrinsic::Le | Intrinsic::Gt | Intrinsic::Ge => {
+            let cmp = if width.is_signed() { (x as i64).cmp(&(y as i64)) } else { x.cmp(&y) };
+            return Some(SsaConst::Bool(match op {
+                Intrinsic::Lt => cmp.is_lt(),
+                Intrinsic::Le => !cmp.is_gt(),
+                Intrinsic::Gt => cmp.is_gt(),
+                Intrinsic::Ge => !cmp.is_lt(),
+                _ => unreachable!(),
+            }));
+        }
+        _ => return None,
+    };
+    Some(wrapped_int(bits, width))
+}
+
 #[derive(Clone, Debug)]
 pub enum InstOp {
     Const(SsaConst),
@@ -669,9 +704,111 @@ pub struct BasicBlock {
     pub term: Terminator,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaneOp {
+    Load { stream: u8, field: u8 },
+    Splat(u64),
+    Parameter(u8),
+    Binary { op: Intrinsic, lhs: u8, rhs: u8 },
+    Shift { left: bool, value: u8, bits: u8 },
+    Select { mask: u8, yes: u8, no: u8 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VectorSink {
+    Reduce { op: Intrinsic, init: u64 },
+    Store { stream: u8, backward: bool },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VectorPlan {
+    pub element: Type,
+    pub seed: Option<u8>,
+    pub length_stream: u8,
+    pub equal_lengths: bool,
+    pub stride: u8,
+    pub lanes: Vec<LaneOp>,
+    pub sink: VectorSink,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ByteTransform {
+    Copy,
+    Shift { start: u8, width: u8, delta: u8 },
+    Replace { target: CopyOperand, replacement: CopyOperand },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ByteMap {
+    pub source: ValueId,
+    pub destination: ValueId,
+    pub index: ValueId,
+    pub end: ValueId,
+    pub transform: ByteTransform,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyOperand {
+    Immediate(u64),
+    Value(ValueId),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CopyStream {
+    pub base: ValueId,
+    pub offset: CopyOperand,
+    pub data_pointer: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransferSource {
+    Copy { stream: CopyStream, backward: bool, check_overlap: bool },
+    Fill(CopyOperand),
+}
+
+impl TransferSource {
+    pub fn stream(self) -> Option<CopyStream> {
+        match self {
+            Self::Copy { stream, .. } => Some(stream),
+            Self::Fill(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BufferTransfer {
+    pub source: TransferSource,
+    pub destination: CopyStream,
+    pub low: CopyOperand,
+    pub high: CopyOperand,
+    pub stride: u32,
+}
+
+impl BufferTransfer {
+    pub fn min_elements(&self) -> u32 {
+        let bytes: u32 = match self.source {
+            TransferSource::Fill(_) => 4,
+            TransferSource::Copy { .. } => 16,
+        };
+        bytes.div_ceil(self.stride)
+    }
+}
+
 /// Proven vectorizable loop idioms discovered by the SSA loop recognizer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoopVectorIdiom {
+    BufferTransfer { preheader: BlockId, header: BlockId, exit: BlockId, plan: BufferTransfer },
+    ByteMap { preheader: BlockId, header: BlockId, exit: BlockId, map: ByteMap },
+    VectorLoop { header: BlockId, plan: Box<VectorPlan> },
+    LoopRegion {
+        preheader: BlockId,
+        header: BlockId,
+        exit: BlockId,
+        base: ValueId,
+        length: ValueId,
+        accumulator: ValueId,
+        plan: Box<VectorPlan>,
+    },
     /// Packed modular sum of affine qwords, optionally flooring each signed lane at zero.
     U64SumReduction {
         header: BlockId,
@@ -704,9 +841,9 @@ pub enum LoopVectorIdiom {
         needle: ValueId,
         init_cnt: ValueId,
     },
-    /// Packed byte first-index search: `for i in 0..len(bs) { if bs[i] == needle { return i } }`.
     ByteFindScan {
         header: BlockId,
+        start: Option<ValueId>,
         slice_param: ValueId,
         needle: ValueId,
         not_found: ValueId,

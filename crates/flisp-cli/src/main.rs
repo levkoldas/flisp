@@ -43,7 +43,7 @@ fn print_usage() {
     println!("  inspect <file.fl|pkg.flpkg|interface.fli> [--target T] [-I dir] [-O0|-O2] [--layouts] [--effects] [--calls] [--ssa] [--llvm] [--asm] [--roots]");
     println!("  inspect <executable>  (ELF64, PE32+, or WebAssembly; no source required)");
     println!("  repl [-I dir] [-O0|-O2]");
-    println!("  bench [--target wasm32|host] [--smoke]");
+    println!("  bench [--target wasm32|host] [--applications] [--smoke]");
 }
 
 fn main() -> ExitCode {
@@ -229,6 +229,7 @@ fn cmd_bundle(args: &[String]) -> Result<(), String> {
         &art.ssa,
         art.syms,
         art.typed.type_defs,
+        art.eval_instances,
         art.eval_type_functions,
         art.eval_protocol_defs,
         art.eval_protocol_impls,

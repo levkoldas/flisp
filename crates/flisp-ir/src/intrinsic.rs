@@ -326,6 +326,11 @@ impl Intrinsic {
         let fmt = |t: &Type| t.format(syms, type_defs);
         let a0 = arg_tys.first().copied();
         match self {
+            ReduceOrdered | ReduceFast => {
+                if !is_unresolved(ret_ty) && !matches!(ret_ty, Type::Int(_) | Type::Float(_)) {
+                    return Some(("E0201", format!("reduction requires fixed-width integer or float elements, found `{}`", fmt(ret_ty))));
+                }
+            }
             BufLen => {
                 if let Some(t) = a0 && !is_unresolved(t) && !matches!(t, Type::Buffer(_)) {
                     return Some(("E0201", format!("expected a Buffer, found `{}`", fmt(t))));

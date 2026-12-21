@@ -5,6 +5,7 @@ use crate::allocation_profile::{AllocationProfileRow, SourceProvenance};
 use crate::continuation_trace::{ContinuationAction, ContinuationTrace, StackSnapshot};
 use crate::native_image::NativeProgram;
 use crate::value::{ElemKind, RuntimeError, Value};
+use flisp_codegen::runtime_abi::{EXACT_POW10, POOL_STRING, PackedEquality, STRING_RANGE, TRIM_STRING, native_buffer_descriptor};
 use flisp_codegen::{
     CaptureEntryRaw, ConstPoolBase, GcShadowFrame, JitModule, NativeTrapCode, RestorePlan,
     RuntimeInstrumentation, RuntimeSymbols, SavedRegs,
@@ -14,8 +15,7 @@ use flisp_common::{
 };
 use flisp_expand::{ExpandConfig, ExpandOutput, load_and_expand_graph};
 use flisp_gc::{
-    BuiltInDescs, GcAny, Heap, HeapConfig, HeapRef, RootSet, ScratchMark, SharedBuffer, SpaceKind,
-    header_desc_id, header_space,
+    BuiltInDescs, GcAny, Heap, HeapConfig, HeapRef, RootSet, ScratchMark, SharedBuffer, header_desc_id,
 };
 use flisp_ir::{
     BindingId, IntWidth, Intrinsic, NativeTypeTags, SsaModule, Type, native_bitmap_words,
@@ -28,6 +28,7 @@ use flisp_types::TypeChecker;
 use std::boxed::Box as StdBox;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::NumBuffer;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
@@ -652,6 +653,49 @@ struct NativeSliceObj {
     stride: usize,
 }
 
+struct PackedView {
+    owner: HeapRef,
+    external: *mut u8,
+    byte_offset: usize,
+    len: usize,
+}
+
+impl PackedView {
+    #[inline]
+    fn managed(owner: HeapRef) -> Self {
+        Self {
+            owner, external: std::ptr::null_mut(), byte_offset: 0,
+            len: unsafe { owner.read_var_len() },
+        }
+    }
+
+    #[inline]
+    fn data(&self) -> *mut u8 {
+        if self.owner.is_null() { self.external }
+        else { unsafe { self.owner.var_data_ptr().add(self.byte_offset) } }
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.data(), self.len) }
+    }
+
+    #[inline]
+    fn window(mut self, bounds: &[u64], stride: usize) -> Result<Self, RuntimeError> {
+        if let [lo, hi] = *bounds {
+            let (start, end) = (lo as usize, hi as usize);
+            if start > end || end > self.len {
+                return Err(RuntimeError::BoundsOutOfRange { index: end, len: self.len });
+            }
+            let skip = start * stride;
+            if self.owner.is_null() { self.external = unsafe { self.external.add(skip) }; }
+            self.byte_offset += skip;
+            self.len = end - start;
+        }
+        Ok(self)
+    }
+}
+
 /// Stable heap-allocated frozen-buffer descriptor matching `[+0: header | +8: len | +16: data_ptr]`.
 #[repr(C)]
 struct NativeFrozenObj {
@@ -751,6 +795,7 @@ pub struct NativeRuntime {
     // Runtime reflective compilation owns a disjoint range of lexical IDs.
     next_eval_binding: u32,
     eval_type_defs: Vec<flisp_ir::TypeDef>,
+    eval_instances: Arc<flisp_opt::monomorph::NominalInstances>,
     eval_type_functions: Vec<flisp_ir::TypeFunctionDef>,
     eval_protocol_defs: Vec<flisp_ir::ProtocolDef>,
     eval_protocol_impls: Vec<flisp_ir::ProtocolImpl>,
@@ -776,44 +821,6 @@ struct NativeRoots<'a> {
     frozen_bufs: &'a mut HashMap<u64, Box<NativeFrozenObj>>,
     local_frozen_addrs: &'a [u64],
     extra: &'a mut [HeapRef],
-}
-
-// The allocation arguments live in dedicated native staging slots. Only the
-// collector needs to interpret them as roots, and can relocate them in place.
-struct AggregateRoots<'a, 'rt> {
-    ordinary: &'a mut NativeRoots<'rt>,
-    fields: &'a mut [u64],
-    bitmap: &'a [u64],
-}
-
-impl RootSet for AggregateRoots<'_, '_> {
-    fn visit_roots(&mut self, visit: &mut dyn FnMut(&mut HeapRef)) {
-        self.ordinary.visit_roots(visit);
-        for i in native_pointer_indices(self.bitmap) {
-            let word = &mut self.fields[i];
-            let mut root = HeapRef(*word as usize);
-            if !root.is_null() {
-                visit(&mut root);
-                *word = root.0 as u64;
-            }
-        }
-    }
-
-    fn visit_any_roots(&mut self, visit: &mut dyn FnMut(&mut GcAny)) {
-        self.ordinary.visit_any_roots(visit);
-    }
-
-    fn sweep_weak(&mut self, is_live: &mut dyn FnMut(&mut HeapRef) -> bool) {
-        self.ordinary.sweep_weak(is_live);
-    }
-
-    fn visit_ephemerons(
-        &mut self,
-        is_key_live: &mut dyn FnMut(HeapRef) -> bool,
-        visit_val: &mut dyn FnMut(&mut HeapRef),
-    ) {
-        self.ordinary.visit_ephemerons(is_key_live, visit_val);
-    }
 }
 
 /// The frame header and slots must be readable within the active stack or its saved copy.
@@ -1025,6 +1032,7 @@ impl NativeRuntime {
             local_frozen_addrs: Vec::new(),
             next_eval_binding: 0x7000_0000,
             eval_type_defs: Vec::new(),
+            eval_instances: Arc::default(),
             eval_type_functions: Vec::new(),
             eval_protocol_defs: Vec::new(),
             eval_protocol_impls: Vec::new(),
@@ -1217,7 +1225,7 @@ impl NativeRuntime {
                 Some(&self.syms),
             )));
         }
-        monomorphize_module(&mut typed, &mut self.syms, &mut diags);
+        let report = monomorphize_module(&mut typed, &mut self.syms, &mut diags);
         if diags.has_errors() {
             return Err(RuntimeError::InvalidSyntax(diags.render_all(
                 &sources,
@@ -1268,6 +1276,7 @@ impl NativeRuntime {
         let (ssa, _, _) = self.optimization.lower(&mut typed, &mut self.syms);
         if !typed.type_defs.is_empty() {
             self.eval_type_defs = typed.type_defs.clone();
+            self.eval_instances = Arc::new(report.instances);
         }
         if !expanded.module.type_functions.is_empty() {
             self.eval_type_functions = expanded.module.type_functions.clone();
@@ -1331,6 +1340,7 @@ impl NativeRuntime {
         self.frozen_bufs.clear();
         self.local_frozen_addrs.clear();
         self.eval_type_defs.clear();
+        self.eval_instances = Arc::default();
         self.eval_type_functions.clear();
         self.eval_protocol_defs.clear();
         self.eval_protocol_impls.clear();
@@ -1348,6 +1358,7 @@ impl NativeRuntime {
             symbols,
             tags,
             eval_type_defs,
+            eval_instances,
             eval_type_functions,
             eval_protocol_defs,
             eval_protocol_impls,
@@ -1359,6 +1370,7 @@ impl NativeRuntime {
         self.syms = symbols;
         *self.shared.type_tags.lock().unwrap() = tags;
         self.eval_type_defs = eval_type_defs;
+        self.eval_instances = Arc::new(eval_instances);
         self.eval_type_functions = eval_type_functions;
         self.eval_protocol_defs = eval_protocol_defs;
         self.eval_protocol_impls = eval_protocol_impls;
@@ -1414,7 +1426,7 @@ impl NativeRuntime {
                 Some(&self.syms),
             )));
         }
-        monomorphize_module(&mut typed, &mut self.syms, &mut diags);
+        let report = monomorphize_module(&mut typed, &mut self.syms, &mut diags);
         if diags.has_errors() {
             return Err(RuntimeError::InvalidSyntax(diags.render_all(
                 sm,
@@ -1432,6 +1444,7 @@ impl NativeRuntime {
         };
         if !typed.type_defs.is_empty() {
             self.eval_type_defs = typed.type_defs.clone();
+            self.eval_instances = Arc::new(report.instances);
         }
         if !expanded.module.type_functions.is_empty() {
             self.eval_type_functions = expanded.module.type_functions.clone();
@@ -1516,6 +1529,7 @@ impl NativeRuntime {
             let _guard = RuntimeGuard::enter(self);
             top_fn(fn_ptr as u64, arg0, arg1)
         };
+        self.heap.flush_allocations();
         if let Some(err) = self.pending_error.take() {
             Err(err)
         } else {
@@ -1652,10 +1666,10 @@ impl NativeRuntime {
         }
     }
 
-    fn type_tag_name(&self, tag: u64) -> String {
+    fn type_tag_name(&self, tag: u64) -> std::borrow::Cow<'static, str> {
         if native_tag_is_exact(tag) {
             if let Some(ty) = self.shared.type_tags.lock().unwrap().resolve(tag) {
-                return ty.format(&self.syms, &[]);
+                return ty.format(&self.syms, &[]).into();
             }
         }
         native_type_tag_name(tag).into()
@@ -1748,35 +1762,44 @@ impl NativeRuntime {
     }
 
     #[inline]
-    fn alloc_native_slice(
-        &mut self,
-        len: usize,
-        data_ptr: *mut u8,
-        owner: HeapRef,
-        byte_offset: usize,
-        stride: usize,
-        origin: OriginId,
-    ) -> u64 {
-        let mut owner_root = [owner];
-        let obj = self.with_roots(&mut owner_root, |heap, roots| {
+    fn packed_view(&self, value: u64, tag: u64) -> Result<PackedView, RuntimeError> {
+        Ok(match tag {
+            26 | 34 => PackedView::managed(HeapRef(value as usize)),
+            27 => {
+                let Some(frozen) = self.frozen_bufs.get(&value) else {
+                    return Err(RuntimeError::TypeMismatch {
+                        expected: "FrozenBuffer".into(), found: "invalid handle".into(),
+                    });
+                };
+                PackedView {
+                    owner: frozen.owner(), external: frozen.data_ptr.cast_mut(), byte_offset: 0, len: frozen.len,
+                }
+            }
+            0 | 28 | 29 => {
+                let slice = unsafe { &*(value as *const NativeSliceObj) };
+                PackedView {
+                    owner: slice.owner, external: slice.data_ptr, byte_offset: slice.byte_offset, len: slice.len,
+                }
+            }
+            _ => unreachable!("invalid packed view tag {tag}"),
+        })
+    }
+
+    #[inline]
+    fn alloc_native_slice(&mut self, mut view: PackedView, stride: usize, origin: OriginId) -> u64 {
+        let obj = self.with_roots(std::slice::from_mut(&mut view.owner), |heap, roots| {
             heap.alloc_fixed(BuiltInDescs::NATIVE_SLICE, origin, roots)
         });
-        let owner = owner_root[0];
-        let resolved_ptr = if !owner.is_null() {
-            unsafe { owner.var_data_ptr().add(byte_offset) }
-        } else {
-            data_ptr
-        };
         unsafe {
-            let p = obj.payload_ptr();
-            *(p as *mut usize) = len;
-            *(p.add(8) as *mut *mut u8) = resolved_ptr;
-            *(p.add(16) as *mut HeapRef) = owner;
-            *(p.add(24) as *mut usize) = byte_offset;
-            *(p.add(32) as *mut usize) = stride;
+            let slice = obj.as_ptr().cast::<NativeSliceObj>();
+            (*slice).len = view.len;
+            (*slice).data_ptr = view.data();
+            (*slice).owner = view.owner;
+            (*slice).byte_offset = view.byte_offset;
+            (*slice).stride = stride;
         }
-        if !owner.is_null() {
-            self.heap.write_barrier(obj, owner);
+        if !view.owner.is_null() {
+            self.heap.write_barrier(obj, view.owner);
         }
         obj.0 as u64
     }
@@ -1798,6 +1821,7 @@ impl NativeRuntime {
         // not on allocation fast paths. The collector traces and rewrites the
         // owning roots before we recreate these interior addresses.
         // https://llvm.org/docs/Statepoints.html
+        self.heap.flush_allocations();
         let before = (self.heap.stats.minor_collections, self.heap.stats.major_collections);
         let mut roots = NativeRoots {
             shadow_top: self.shadow_top,
@@ -1823,7 +1847,7 @@ impl NativeRuntime {
     fn check_packed_allocation(&self, len: usize, stride: usize) -> Result<(), RuntimeError> {
         // The native packed-buffer descriptor adds a header, length and at
         // most seven bytes of alignment. Keep pointer arithmetic in range.
-        if len > MAX_PACKED_PAYLOAD / stride {
+        if len.checked_mul(stride).is_none_or(|bytes| bytes > MAX_PACKED_PAYLOAD) {
             return Err(RuntimeError::Arithmetic("packed allocation size exceeds addressable memory".into()));
         }
         Ok(())
@@ -1836,16 +1860,10 @@ impl NativeRuntime {
         origin: OriginId,
         extra: &mut [HeapRef],
     ) -> HeapRef {
+        if let Some(obj) = unsafe { self.heap.try_alloc_packed::<true>(desc, len, origin) } {
+            return obj;
+        }
         self.with_roots(extra, |heap, roots| heap.alloc_var(desc, len, origin, roots))
-    }
-
-    /// Split the payload of a native aggregate, skipping its non-reference prefix.
-    fn native_fields(&self, obj: HeapRef, prefix_words: usize) -> (&[u64], &[u64]) {
-        let len = unsafe { obj.read_var_len() } - prefix_words;
-        let data = unsafe {
-            std::slice::from_raw_parts(obj.var_data_ptr().cast::<u64>().add(prefix_words), len)
-        };
-        data.split_at(native_field_words(len))
     }
 
     fn alloc_native_words(
@@ -1855,76 +1873,142 @@ impl NativeRuntime {
         fields: &mut [u64],
         bitmap: &[u64],
         origin: OriginId,
+        site: u32,
     ) -> u64 {
-        let len = prefix.len() + fields.len() + bitmap.len();
-        let obj = self.with_roots(&mut [], |heap, ordinary| {
-            heap.alloc_var(desc, len, origin, &mut AggregateRoots { ordinary, fields, bitmap })
-        });
-        unsafe {
-            let data = obj.var_data_ptr().cast::<u64>();
-            std::ptr::copy_nonoverlapping(prefix.as_ptr(), data, prefix.len());
-            let dest = data.add(prefix.len());
-            std::ptr::copy_nonoverlapping(fields.as_ptr(), dest, fields.len());
-            std::ptr::copy_nonoverlapping(bitmap.as_ptr(), dest.add(fields.len()), bitmap.len());
-            if header_space(obj.read_header()) != SpaceKind::Nursery {
-                for i in native_pointer_indices(bitmap) {
-                    self.heap.write_barrier(obj, HeapRef(fields[i] as usize));
-                }
-            }
-        }
-        obj.0 as u64
+        self.with_roots(&mut [], |heap, roots| {
+            heap.alloc_native_words(desc, prefix, fields, bitmap, origin, site, roots).0 as u64
+        })
     }
 
     fn alloc_native_option(&mut self, some: Option<(u64, u64)>, origin: OriginId) -> u64 {
         match some {
             Some((value, bitmap)) => {
-                self.alloc_native_words(BuiltInDescs::NATIVE_SUM, &[1], &mut [value], &[bitmap], origin)
+                self.alloc_native_words(BuiltInDescs::NATIVE_SUM, &[1], &mut [value], &[bitmap], origin, 0)
             }
-            None => self.alloc_native_words(BuiltInDescs::NATIVE_SUM, &[0], &mut [], &[], origin),
+            None => self.alloc_native_words(BuiltInDescs::NATIVE_SUM, &[0], &mut [], &[], origin, 0),
         }
     }
 
-    fn packed_bytes(&self, source: HeapRef, representation: u64) -> &[u8] {
-        if matches!(representation, 28 | 29) {
-            let slice = unsafe { &*source.as_ptr().cast::<NativeSliceObj>() };
-            unsafe { std::slice::from_raw_parts(slice.data_ptr, slice.len) }
-        } else if representation == 27 {
-            self.frozen_bufs.get(&(source.0 as u64)).map_or(&[], |fb| fb.bytes())
-        } else {
-            unsafe { std::slice::from_raw_parts(source.var_data_ptr(), source.read_var_len()) }
-        }
-    }
-
-    fn copy_string_bytes(
-        &mut self, mut source: HeapRef, range: std::ops::Range<usize>, descriptor: flisp_ir::DescId, origin: OriginId,
+    #[inline]
+    unsafe fn alloc_uninit_var_rooted(
+        &mut self,
+        desc: flisp_ir::DescId,
+        len: usize,
+        origin: OriginId,
+        extra: &mut [HeapRef],
     ) -> HeapRef {
-        let result = self.alloc_var_rooted(descriptor, range.len(), origin, std::slice::from_mut(&mut source));
-        // Allocation can move the source. Borrow its bytes only after location
-        // updates, and perform no more heap operations until copying finishes.
-        let bytes = &self.heap.read_string(source).as_bytes()[range];
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), result.var_data_ptr(), bytes.len()) };
+        if let Some(obj) = unsafe { self.heap.try_alloc_packed::<false>(desc, len, origin) } {
+            return obj;
+        }
+        unsafe { self.alloc_uninit_var_slow(desc, len, origin, extra) }
+    }
+
+    #[inline(never)]
+    unsafe fn alloc_uninit_var_slow(
+        &mut self, desc: flisp_ir::DescId, len: usize, origin: OriginId, extra: &mut [HeapRef],
+    ) -> HeapRef {
+        let obj = self.with_roots(extra, |heap, roots| unsafe { heap.alloc_uninit_var(desc, len, origin, roots) });
+        if cfg!(debug_assertions) && desc == BuiltInDescs::BUF_REF {
+            let header = unsafe { obj.read_header() };
+            debug_assert!(flisp_gc::header_space(header) == flisp_gc::SpaceKind::Nursery
+                || flisp_gc::object::header_is_remembered(header));
+        }
+        obj
+    }
+
+    #[inline]
+    fn copy_string_bytes(
+        &mut self, mut source: PackedView, descriptor: flisp_ir::DescId, origin: OriginId,
+    ) -> HeapRef {
+        let result = unsafe {
+            self.alloc_uninit_var_rooted(descriptor, source.len, origin, std::slice::from_mut(&mut source.owner))
+        };
+        unsafe { move_bytes(source.data(), result.var_data_ptr(), source.len) };
         result
     }
 
-    fn concat_strings(&mut self, mut sources: [HeapRef; 2], origin: OriginId) -> Result<HeapRef, RuntimeError> {
-        let left_len = self.heap.read_string(sources[0]).len();
-        let right_len = self.heap.read_string(sources[1]).len();
-        // Both managed payload sizes are bounded by isize::MAX.
-        let len = left_len + right_len;
+    #[inline(always)]
+    fn text_view(&self, value: u64, tag: u64, bounds: &mut &[u64]) -> Result<PackedView, RuntimeError> {
+        if tag & 0xff == 0 {
+            return Ok(PackedView::managed(HeapRef(value as usize)));
+        }
+        let (byte_offset, text) = string_part(&self.heap, &self.const_strings, value, tag, bounds)?;
+        let pooled = tag & POOL_STRING != 0;
+        Ok(PackedView {
+            owner: if pooled { HeapRef::NULL } else { HeapRef(value as usize) },
+            external: if pooled { text.as_ptr().cast_mut() } else { std::ptr::null_mut() },
+            byte_offset, len: text.len(),
+        })
+    }
+
+    fn concat_strings<const WINDOWS: bool>(
+        &mut self, a: u64, b: u64, tags: u64, mut bounds: &[u64], origin: OriginId,
+    ) -> Result<HeapRef, RuntimeError> {
+        let mask = if WINDOWS { 0xff } else { POOL_STRING };
+        let mut left = self.text_view(a, tags & mask, &mut bounds)?;
+        let mut right = self.text_view(b, (tags >> 8) & mask, &mut bounds)?;
+        let len = left.len + right.len;
         self.check_packed_allocation(len, 1)?;
-        let result = self.alloc_var_rooted(BuiltInDescs::STRING, len, origin, &mut sources);
-        let left = self.heap.read_string(sources[0]).as_bytes();
-        let right = self.heap.read_string(sources[1]).as_bytes();
+        let mut sources = [left.owner, right.owner];
+        let result = unsafe { self.alloc_uninit_var_rooted(BuiltInDescs::STRING, len, origin, &mut sources) };
+        [left.owner, right.owner] = sources;
         unsafe {
-            std::ptr::copy_nonoverlapping(left.as_ptr(), result.var_data_ptr(), left_len);
-            std::ptr::copy_nonoverlapping(right.as_ptr(), result.var_data_ptr().add(left_len), right_len);
+            move_bytes(left.data(), result.var_data_ptr(), left.len);
+            move_bytes(right.data(), result.var_data_ptr().add(left.len), right.len);
         }
         Ok(result)
     }
 
-    fn string_from_bytes(&mut self, mut source: HeapRef, representation: u64, origin: OriginId) -> Result<HeapRef, RuntimeError> {
-        let bytes = self.packed_bytes(source, representation);
-        let prefix = std::str::from_utf8(bytes).map_or_else(|error| error.valid_up_to(), str::len);
+    #[inline(never)]
+    fn concat_scalar<const INTEGER: bool>(
+        &mut self, mut source: HeapRef, value: u64, tag: u64, prepend: bool, origin: OriginId,
+    ) -> Result<HeapRef, RuntimeError> {
+        let mut buffer;
+        let scalar = if INTEGER {
+            ScalarText::Number(Decimal::from_tag(value, tag))
+        } else {
+            buffer = FloatBuffer::EMPTY;
+            ScalarText::from_tag(value, tag, &mut buffer)
+        };
+        let text_len = unsafe { source.read_var_len() };
+        let width = scalar.len();
+        let len = text_len + width;
+        self.check_packed_allocation(len, 1)?;
+        let result = unsafe {
+            self.alloc_uninit_var_rooted(BuiltInDescs::STRING, len, origin, std::slice::from_mut(&mut source))
+        };
+        let (text_at, scalar_at) = if prepend { (width, 0) } else { (0, text_len) };
+        unsafe {
+            let dst = result.var_data_ptr();
+            scalar.write(dst.add(scalar_at));
+            move_bytes(source.var_data_ptr(), dst.add(text_at), text_len);
+        }
+        Ok(result)
+    }
+
+    #[inline]
+    fn string_from_bytes(&mut self, args: &[u64], representation: u64, origin: OriginId) -> Result<HeapRef, RuntimeError> {
+        let take = representation & flisp_codegen::runtime_abi::TAKE_BYTE_BUFFER != 0;
+        let tag = representation & !flisp_codegen::runtime_abi::TAKE_BYTE_BUFFER;
+        let view = self.packed_view(args[0], tag)?.window(&args[1..], 1)?;
+        let bytes = view.bytes();
+        if !short_ascii(bytes) && let Err(error) = std::str::from_utf8(bytes) {
+            return self.string_from_invalid_bytes(view, error.valid_up_to(), origin);
+        }
+        if take {
+            debug_assert!(tag == 26 && args.len() == 1);
+            unsafe { view.owner.seal_utf8_buffer() };
+            return Ok(view.owner);
+        }
+        self.check_packed_allocation(view.len, 1)?;
+        Ok(self.copy_string_bytes(view, BuiltInDescs::STRING, origin))
+    }
+
+    #[cold]
+    fn string_from_invalid_bytes(
+        &mut self, mut view: PackedView, prefix: usize, origin: OriginId,
+    ) -> Result<HeapRef, RuntimeError> {
+        let bytes = view.bytes();
         const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
         // Utf8Chunks implements the same replacement semantics as
         // String::from_utf8_lossy. Size then write directly in O(n) time and
@@ -1934,21 +2018,24 @@ impl NativeRuntime {
             len.saturating_add(chunk.valid().len() + if chunk.invalid().is_empty() { 0 } else { REPLACEMENT.len() })
         });
         self.check_packed_allocation(len, 1)?;
-        let result = self.alloc_var_rooted(BuiltInDescs::STRING, len, origin, std::slice::from_mut(&mut source));
-        let bytes = self.packed_bytes(source, representation);
+        let result = unsafe {
+            self.alloc_uninit_var_rooted(BuiltInDescs::STRING, len, origin, std::slice::from_mut(&mut view.owner))
+        };
+        let bytes = view.bytes();
         unsafe {
-            let output = std::slice::from_raw_parts_mut(result.var_data_ptr(), len);
-            output[..prefix].copy_from_slice(&bytes[..prefix]);
+            let output = result.var_data_ptr();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, prefix);
             let mut pos = prefix;
             for chunk in bytes[prefix..].utf8_chunks() {
                 let valid = chunk.valid().as_bytes();
-                output[pos..pos + valid.len()].copy_from_slice(valid);
+                std::ptr::copy_nonoverlapping(valid.as_ptr(), output.add(pos), valid.len());
                 pos += valid.len();
                 if !chunk.invalid().is_empty() {
-                    output[pos..pos + REPLACEMENT.len()].copy_from_slice(REPLACEMENT);
+                    std::ptr::copy_nonoverlapping(REPLACEMENT.as_ptr(), output.add(pos), REPLACEMENT.len());
                     pos += REPLACEMENT.len();
                 }
             }
+            debug_assert_eq!(pos, len);
         }
         Ok(result)
     }
@@ -2021,7 +2108,7 @@ impl NativeRuntime {
         // Never shorten a managed object's length header: the collector uses
         // it to step to the next object. Copy only on a size-hint miss.
         let mut roots = [*path, prefix];
-        let result = self.alloc_var_rooted(descriptor, size, origin, &mut roots);
+        let result = unsafe { self.alloc_uninit_var_rooted(descriptor, size, origin, &mut roots) };
         *path = roots[0];
         unsafe {
             if filled != 0 {
@@ -2043,8 +2130,90 @@ impl NativeRuntime {
         self.with_roots(extra, |heap, roots| heap.alloc_fixed(desc, origin, roots))
     }
 
+    #[inline(never)]
+    fn concat_parts<const N: usize, const VIEWS: bool>(
+        &mut self, args: &[u64], tags: u64, mut bounds: &[u64], origin: OriginId,
+    ) -> Result<HeapRef, RuntimeError> {
+        let mut scalars = [None; N];
+        let mut floats = [FloatBuffer::EMPTY; N];
+        let mut ranges = [(0usize, 0usize); N];
+        let mut sources = [HeapRef::NULL; N];
+        let sources = &mut sources[..args.len()];
+        let mut len = 0usize;
+        for (i, ((&arg, tag), buffer)) in args.iter().zip(tags.to_le_bytes()).zip(&mut floats).enumerate() {
+            let tag = u64::from(tag);
+            let width = if VIEWS && tag & (STRING_RANGE | TRIM_STRING) != 0 {
+                let (start, text) = string_part(&self.heap, &self.const_strings, arg, tag, &mut bounds)?;
+                ranges[i] = (start, text.len());
+                if tag & POOL_STRING == 0 {
+                    sources[i] = HeapRef(arg as usize);
+                }
+                text.len()
+            } else if tag == 0 {
+                let source = HeapRef(arg as usize);
+                sources[i] = source;
+                unsafe { source.read_var_len() }
+            } else if tag == POOL_STRING {
+                self.const_strings[arg as usize].len()
+            } else {
+                let scalar = ScalarText::from_tag(arg, tag, buffer);
+                scalars[i] = Some(scalar);
+                scalar.len()
+            };
+            len = len.saturating_add(width);
+        }
+        self.check_packed_allocation(len, 1)?;
+        let result = unsafe { self.alloc_uninit_var_rooted(BuiltInDescs::STRING, len, origin, sources) };
+        let mut offset = 0;
+        for (i, ((&arg, &scalar), &source)) in args.iter().zip(&scalars).zip(sources.iter()).enumerate() {
+            let dst = unsafe { result.var_data_ptr().add(offset) };
+            if let Some(scalar) = scalar {
+                unsafe { scalar.write(dst) };
+                offset += scalar.len();
+            } else {
+                let text = if source.is_null() {
+                    &self.const_strings[arg as usize]
+                } else {
+                    self.heap.read_string(source)
+                };
+                let (start, len) = if VIEWS && tags & ((STRING_RANGE | TRIM_STRING) << (i * 8)) != 0 {
+                    ranges[i]
+                } else { (0, text.len()) };
+                unsafe { move_bytes(text.as_ptr().add(start), dst, len) };
+                offset += len;
+            }
+        }
+        debug_assert_eq!(offset, len);
+        Ok(result)
+    }
+
+    #[inline(never)]
+    fn string_from_scalar(&mut self, value: u64, tag: u64, origin: OriginId) -> HeapRef {
+        let mut buffer = FloatBuffer::EMPTY;
+        let scalar = ScalarText::from_tag(value, tag, &mut buffer);
+        let result = unsafe { self.alloc_uninit_var_rooted(BuiltInDescs::STRING, scalar.len(), origin, &mut []) };
+        unsafe { scalar.write(result.var_data_ptr()) };
+        result
+    }
+
+    #[inline]
+    fn alloc_stored_string(&mut self, source: StoredString, origin: OriginId) -> HeapRef {
+        let s: &str = match source {
+            StoredString::Literal(idx) => &self.const_strings[idx],
+            StoredString::Symbol(id) => self.syms.resolve(id),
+            StoredString::Argument(idx) => &self.argv[idx],
+        };
+        let len = s.len();
+        let ptr = s.as_ptr();
+        let result = unsafe { self.alloc_uninit_var_rooted(BuiltInDescs::STRING, len, origin, &mut []) };
+        unsafe { move_bytes(ptr, result.var_data_ptr(), len) };
+        result
+    }
+
     fn alloc_string_rooted(&mut self, s: &str, origin: OriginId) -> HeapRef {
-        self.with_roots(&mut [], |heap, roots| heap.alloc_string(s, origin, roots))
+        let result = unsafe { self.alloc_uninit_var_rooted(BuiltInDescs::STRING, s.len(), origin, &mut []) };
+        unsafe { move_bytes(s.as_ptr(), result.var_data_ptr(), s.len()) };
+        result
     }
 
     /// Invoke a 0-arg native closure (`[+16: code_ptr]`) directly on the CPU!
@@ -2230,6 +2399,12 @@ impl NativeRuntime {
         self.deep_equal_inner(type_tag, a, b, &mut seen)
     }
 
+    #[inline]
+    fn string_equal(&self, a: u64, b: u64) -> bool {
+        a == b || (a != 0 && b != 0
+            && self.heap.read_string(HeapRef(a as usize)) == self.heap.read_string(HeapRef(b as usize)))
+    }
+
     fn deep_equal_inner(
         &self,
         type_tag: u64,
@@ -2238,8 +2413,18 @@ impl NativeRuntime {
         seen: &mut HashSet<(usize, usize)>,
     ) -> bool {
         if native_tag_is_exact(type_tag) {
-            let resolved = self.shared.type_tags.lock().unwrap().resolve(type_tag).cloned();
-            if let Some(ty) = resolved {
+            let tags = self.shared.type_tags.lock().unwrap();
+            if let Some(ty) = tags.resolve(type_tag) {
+                if let Type::Slice(elem) | Type::ReadSlice(elem) | Type::Buffer(elem)
+                    | Type::Array { elem, .. } | Type::FrozenBuffer(elem) = ty
+                {
+                    let family = flisp_ir::native_type_tag(ty);
+                    let elem = elem.as_ref().clone();
+                    drop(tags);
+                    return self.deep_equal_sequence(family, &elem, a, b, seen);
+                }
+                let ty = ty.clone();
+                drop(tags);
                 return self.deep_equal_typed_inner(&ty, a, b, seen);
             }
         }
@@ -2258,14 +2443,7 @@ impl NativeRuntime {
                 }
             }
             // String
-            17 => {
-                if a == b {
-                    return true;
-                }
-                let sa = self.heap.read_string(HeapRef(a as usize));
-                let sb = self.heap.read_string(HeapRef(b as usize));
-                sa == sb
-            }
+            17 => self.string_equal(a, b),
             // Datum
             19 => {
                 if a == b {
@@ -2292,16 +2470,10 @@ impl NativeRuntime {
                 }
                 match left.backing {
                     FrozenBacking::Shared(_) => {
-                        if left.tag == 15 {
-                            let pa = left.bytes().as_ptr() as *const f64;
-                            let pb = right.bytes().as_ptr() as *const f64;
-                            (0..left.len).all(|i| unsafe { *pa.add(i) == *pb.add(i) })
-                        } else if left.tag == 14 {
-                            let pa = left.bytes().as_ptr() as *const f32;
-                            let pb = right.bytes().as_ptr() as *const f32;
-                            (0..left.len).all(|i| unsafe { *pa.add(i) == *pb.add(i) })
-                        } else {
-                            left.bytes() == right.bytes()
+                        match left.tag {
+                            15 => unsafe { float_equal::<f64, 4>(left.data_ptr, right.data_ptr, left.len) },
+                            14 => unsafe { float_equal::<f32, 8>(left.data_ptr, right.data_ptr, left.len) },
+                            _ => left.bytes() == right.bytes(),
                         }
                     }
                     FrozenBacking::Local(_) => left.local_words().iter().zip(right.local_words()).all(|(&l, &r)| {
@@ -2330,9 +2502,7 @@ impl NativeRuntime {
                     let da = header_desc_id(unsafe { sa.owner.read_header() });
                     let db = header_desc_id(unsafe { sb.owner.read_header() });
                     if da == BuiltInDescs::BUF_F64 && db == BuiltInDescs::BUF_F64 {
-                        let pa = sa.data_ptr as *const f64;
-                        let pb = sb.data_ptr as *const f64;
-                        return (0..sa.len).all(|i| unsafe { *pa.add(i) == *pb.add(i) });
+                        return unsafe { float_equal::<f64, 4>(sa.data_ptr, sb.data_ptr, sa.len) };
                     }
                     if da == BuiltInDescs::BUF_REF && db == BuiltInDescs::BUF_REF {
                         let pa = sa.data_ptr as *const HeapRef;
@@ -2413,45 +2583,76 @@ impl NativeRuntime {
         }
     }
 
-    fn deep_equal_seq_bytes(
-        &self,
-        elem: &flisp_ir::Type,
-        pa: *const u8,
-        pb: *const u8,
-        len: usize,
-        seen: &mut HashSet<(usize, usize)>,
-    ) -> bool {
-        let stride = flisp_ir::native_element_stride(elem) as usize;
-        match elem {
-            flisp_ir::Type::Unit
-            | flisp_ir::Type::Bool
-            | flisp_ir::Type::Char
-            | flisp_ir::Type::Int(_)
-            | flisp_ir::Type::Symbol => {
-                let nbytes = len * stride;
-                unsafe {
-                    std::slice::from_raw_parts(pa, nbytes) == std::slice::from_raw_parts(pb, nbytes)
+    fn sequence_pair(&self, family: u64, a: u64, b: u64) -> Option<(*const u8, *const u8, usize)> {
+        let (pa, pb, len, other_len) = match family {
+            28 | 29 => {
+                let left = unsafe { &*(a as *const NativeSliceObj) };
+                let right = unsafe { &*(b as *const NativeSliceObj) };
+                (left.data_ptr.cast_const(), right.data_ptr.cast_const(), left.len, right.len)
+            }
+            26 | 34 => {
+                let left = HeapRef(a as usize);
+                let right = HeapRef(b as usize);
+                let lengths = unsafe { (left.read_var_len(), right.read_var_len()) };
+                (left.var_data_ptr().cast_const(), right.var_data_ptr().cast_const(), lengths.0, lengths.1)
+            }
+            27 => {
+                let (left, right) = (self.frozen_bufs.get(&a)?, self.frozen_bufs.get(&b)?);
+                if matches!(left.backing, FrozenBacking::Shared(_)) != matches!(right.backing, FrozenBacking::Shared(_)) {
+                    return None;
                 }
+                (left.data_ptr, right.data_ptr, left.len, right.len)
             }
-            flisp_ir::Type::Float(flisp_ir::FloatWidth::F32) => {
-                let fa = pa as *const f32;
-                let fb = pb as *const f32;
-                (0..len).all(|i| unsafe { *fa.add(i) == *fb.add(i) })
-            }
-            flisp_ir::Type::Float(flisp_ir::FloatWidth::F64) => {
-                let fa = pa as *const f64;
-                let fb = pb as *const f64;
-                (0..len).all(|i| unsafe { *fa.add(i) == *fb.add(i) })
-            }
-            _ => {
-                let wa = pa as *const u64;
-                let wb = pb as *const u64;
-                (0..len).all(|i| {
-                    let (va, vb) = unsafe { (*wa.add(i), *wb.add(i)) };
-                    self.deep_equal_typed_inner(elem, va, vb, seen)
-                })
+            _ => unreachable!("invalid packed sequence type"),
+        };
+        (len == other_len).then_some((pa, pb, len))
+    }
+
+    #[inline]
+    fn packed_equal(&self, layout: PackedEquality, a: u64, b: u64) -> bool {
+        if a == 0 || b == 0 { return a == b; }
+        if a == b && !layout.float { return true; }
+        let Some((pa, pb, len)) = self.sequence_pair(layout.family, a, b) else { return false };
+        Self::packed_data_equal(layout, pa, pb, len)
+    }
+
+    #[inline]
+    fn packed_data_equal(layout: PackedEquality, pa: *const u8, pb: *const u8, len: usize) -> bool {
+        if len == 0 { return true; }
+        unsafe {
+            if layout.float {
+                if layout.stride == 4 {
+                    float_equal::<f32, 8>(pa, pb, len)
+                } else {
+                    float_equal::<f64, 4>(pa, pb, len)
+                }
+            } else {
+                let bytes = len * layout.stride;
+                std::slice::from_raw_parts(pa, bytes) == std::slice::from_raw_parts(pb, bytes)
             }
         }
+    }
+
+    fn deep_equal_sequence(
+        &self,
+        family: u64,
+        elem: &Type,
+        a: u64,
+        b: u64,
+        seen: &mut HashSet<(usize, usize)>,
+    ) -> bool {
+        if let Some(layout) = PackedEquality::new(family, elem) {
+            return self.packed_equal(layout, a, b);
+        }
+        if a == 0 || b == 0 { return a == b; }
+        if !seen.insert((a as usize, b as usize)) { return true; }
+        let Some((pa, pb, len)) = self.sequence_pair(family, a, b) else { return false };
+        let wa = pa.cast::<u64>();
+        let wb = pb.cast::<u64>();
+        (0..len).all(|i| {
+            let (va, vb) = unsafe { (wa.add(i).read_unaligned(), wb.add(i).read_unaligned()) };
+            self.deep_equal_typed_inner(elem, va, vb, seen)
+        })
     }
 
     fn deep_equal_typed_inner(
@@ -2472,74 +2673,25 @@ impl NativeRuntime {
             flisp_ir::Type::String => self.deep_equal_inner(17, a, b, seen),
             flisp_ir::Type::Datum => self.deep_equal_inner(19, a, b, seen),
             flisp_ir::Type::Any => self.deep_equal_inner(30, a, b, seen),
-            flisp_ir::Type::Slice(elem) | flisp_ir::Type::ReadSlice(elem) => {
-                if a == 0 || b == 0 {
-                    return a == b;
-                }
-                if !seen.insert((a as usize, b as usize)) {
-                    return true;
-                }
-                let sa = unsafe { &*(a as *const NativeSliceObj) };
-                let sb = unsafe { &*(b as *const NativeSliceObj) };
-                sa.len == sb.len && self.deep_equal_seq_bytes(elem, sa.data_ptr, sb.data_ptr, sa.len, seen)
-            }
-            flisp_ir::Type::Buffer(elem) | flisp_ir::Type::Array { elem, .. } => {
-                if a == 0 || b == 0 {
-                    return a == b;
-                }
-                if !seen.insert((a as usize, b as usize)) {
-                    return true;
-                }
-                let ha = HeapRef(a as usize);
-                let hb = HeapRef(b as usize);
-                let la = unsafe { ha.read_var_len() };
-                let lb = unsafe { hb.read_var_len() };
-                la == lb && self.deep_equal_seq_bytes(elem, ha.var_data_ptr(), hb.var_data_ptr(), la, seen)
-            }
-            flisp_ir::Type::FrozenBuffer(elem) => {
-                if a == 0 || b == 0 {
-                    return a == b;
-                }
-                if !seen.insert((a as usize, b as usize)) {
-                    return true;
-                }
-                let (Some(left), Some(right)) = (self.frozen_bufs.get(&a), self.frozen_bufs.get(&b)) else {
-                    return false;
-                };
-                if left.len != right.len {
-                    return false;
-                }
-                match (&left.backing, &right.backing) {
-                    (FrozenBacking::Shared(_), FrozenBacking::Shared(_)) => {
-                        self.deep_equal_seq_bytes(elem, left.bytes().as_ptr(), right.bytes().as_ptr(), left.len, seen)
-                    }
-                    (FrozenBacking::Local(_), FrozenBacking::Local(_)) => left
-                        .local_words()
-                        .iter()
-                        .zip(right.local_words())
-                        .all(|(&l, &r)| self.deep_equal_typed_inner(elem, l, r, seen)),
-                    _ => false,
-                }
+            Type::Slice(elem) | Type::ReadSlice(elem) | Type::Buffer(elem)
+            | Type::Array { elem, .. } | Type::FrozenBuffer(elem) => {
+                self.deep_equal_sequence(flisp_ir::native_type_tag(ty), elem, a, b, seen)
             }
             flisp_ir::Type::Named { def: def_id, args } => {
                 if a == 0 || b == 0 {
                     return a == b;
                 }
-                if !seen.insert((a as usize, b as usize)) {
-                    return true;
-                }
+                let ha = HeapRef(a as usize);
+                let hb = HeapRef(b as usize);
                 if let Some(def) = self.eval_type_defs.iter().find(|d| d.id == *def_id) {
-                    let mut kind = &def.kind;
-                    while let flisp_ir::TypeDefKind::Opaque { underlying: Some(inner) } = kind {
-                        kind = inner;
+                    if !seen.insert((ha.0, hb.0)) {
+                        return true;
                     }
-                    match kind {
+                    match def.kind.effective() {
                         flisp_ir::TypeDefKind::Opaque { .. } => return a == b,
                         flisp_ir::TypeDefKind::Record(rec) => {
-                            let ha = HeapRef(a as usize);
-                            let hb = HeapRef(b as usize);
-                            let (fa, _) = self.native_fields(ha, 0);
-                            let (fb, _) = self.native_fields(hb, 0);
+                            let (fa, _) = unsafe { self.heap.native_fields(ha) };
+                            let (fb, _) = unsafe { self.heap.native_fields(hb) };
                             if fa.len() != rec.fields.len() || fb.len() != rec.fields.len() {
                                 return false;
                             }
@@ -2549,18 +2701,16 @@ impl NativeRuntime {
                             });
                         }
                         flisp_ir::TypeDefKind::Sum(sum) => {
-                            let ha = HeapRef(a as usize);
-                            let hb = HeapRef(b as usize);
-                            let ta = unsafe { ha.var_data_ptr().cast::<u64>().read() };
-                            let tb = unsafe { hb.var_data_ptr().cast::<u64>().read() };
+                            let ta = unsafe { ha.payload_ptr().cast::<u64>().read() };
+                            let tb = unsafe { hb.payload_ptr().cast::<u64>().read() };
                             if ta != tb {
                                 return false;
                             }
                             let Some(variant) = sum.variants.iter().find(|v| u64::from(v.tag) == ta) else {
                                 return false;
                             };
-                            let (fa, _) = self.native_fields(ha, 1);
-                            let (fb, _) = self.native_fields(hb, 1);
+                            let (fa, _) = unsafe { self.heap.native_fields(ha) };
+                            let (fb, _) = unsafe { self.heap.native_fields(hb) };
                             if fa.len() != variant.fields.len() || fb.len() != variant.fields.len() {
                                 return false;
                             }
@@ -2571,10 +2721,7 @@ impl NativeRuntime {
                         }
                     }
                 }
-                if a == b {
-                    return true;
-                }
-                self.deep_equal_heap_inner(HeapRef(a as usize), HeapRef(b as usize), seen)
+                self.deep_equal_heap_inner(ha, hb, seen)
             }
             _ => a == b,
         }
@@ -2592,10 +2739,6 @@ impl NativeRuntime {
         if ha.is_null() || hb.is_null() {
             return false;
         }
-        let pair = (ha.0, hb.0);
-        if !seen.insert(pair) {
-            return true;
-        }
         let da = header_desc_id(unsafe { ha.read_header() });
         let db = header_desc_id(unsafe { hb.read_header() });
         if da != db {
@@ -2603,6 +2746,9 @@ impl NativeRuntime {
         }
         if da == BuiltInDescs::STRING {
             return self.heap.read_string(ha) == self.heap.read_string(hb);
+        }
+        if !seen.insert((ha.0, hb.0)) {
+            return true;
         }
         if da == BuiltInDescs::NATIVE_ANY_BOX {
             let (ta, pa, tb, pb) = unsafe {
@@ -2619,19 +2765,18 @@ impl NativeRuntime {
             return self.deep_equal_inner(ta, pa, pb, seen);
         }
         if matches!(da, BuiltInDescs::NATIVE_RECORD | BuiltInDescs::NATIVE_SUM) {
-            let prefix = usize::from(da == BuiltInDescs::NATIVE_SUM);
-            if prefix != 0
-                && unsafe { ha.var_data_ptr().cast::<u64>().read() != hb.var_data_ptr().cast::<u64>().read() }
+            if da == BuiltInDescs::NATIVE_SUM
+                && unsafe { ha.payload_ptr().cast::<u64>().read() != hb.payload_ptr().cast::<u64>().read() }
             {
                 return false;
             }
-            let (fields_a, bitmap_a) = self.native_fields(ha, prefix);
-            let (fields_b, bitmap_b) = self.native_fields(hb, prefix);
-            if fields_a.len() != fields_b.len() || bitmap_a != bitmap_b {
+            let (fields_a, bitmap_a) = unsafe { self.heap.native_fields(ha) };
+            let (fields_b, bitmap_b) = unsafe { self.heap.native_fields(hb) };
+            if fields_a.len() != fields_b.len() || *bitmap_a != *bitmap_b {
                 return false;
             }
             let mut start = 0;
-            for index in native_pointer_indices(bitmap_a) {
+            for index in native_pointer_indices(&bitmap_a) {
                 if fields_a[start..index] != fields_b[start..index]
                     || !self.deep_equal_heap_inner(
                         HeapRef(fields_a[index] as usize),
@@ -2650,18 +2795,9 @@ impl NativeRuntime {
             if len != unsafe { hb.read_var_len() } {
                 return false;
             }
-            let fa = ha.var_data_ptr() as *const f64;
-            let fb = hb.var_data_ptr() as *const f64;
-            return (0..len).all(|i| unsafe { *fa.add(i) == *fb.add(i) });
+            return unsafe { float_equal::<f64, 4>(ha.var_data_ptr(), hb.var_data_ptr(), len) };
         }
-        let stride = match da {
-            BuiltInDescs::BUF_U8 => 1,
-            BuiltInDescs::BUF_PACKED16 => 2,
-            BuiltInDescs::BUF_PACKED32 => 4,
-            BuiltInDescs::BUF_I64 | BuiltInDescs::BUF_U64 => 8,
-            _ => 0,
-        };
-        if stride != 0 {
+        if da != BuiltInDescs::BUF_REF && let Some(stride) = BuiltInDescs::packed_stride(da) {
             let len = unsafe { ha.read_var_len() };
             let nbytes = len * stride;
             return unsafe {
@@ -2691,6 +2827,9 @@ impl NativeRuntime {
     /// Serialize any sendable value for cross-thread channel transfer or isolate task spawning,
     /// preserving internal DAG sharing across immutable heap objects.
     fn serialize_sendable(&self, raw: u64, type_tag: u64) -> Result<SendableVal, RuntimeError> {
+        if type_tag == 17 {
+            return Ok(SendableVal::String(self.heap.read_string(HeapRef(raw as usize)).to_owned()));
+        }
         let mut nodes = Vec::new();
         let mut seen = HashMap::new();
         let mut visiting = HashSet::new();
@@ -2722,10 +2861,6 @@ impl NativeRuntime {
                     .unwrap_or_else(BigInt::zero);
                 Ok(SendableVal::BigInt(b))
             }
-            17 => {
-                let s = self.heap.read_string(HeapRef(raw as usize)).to_owned();
-                Ok(SendableVal::String(s))
-            }
             18 => Ok(SendableVal::Symbol(self.syms.resolve(SymbolId(raw as u32)).to_owned())),
             19 => {
                 let d = self
@@ -2745,7 +2880,7 @@ impl NativeRuntime {
             20..=26 | 28 | 29 | 31 | 33 | 34 | 35 | 36 | 39 => Err(RuntimeError::NonSendable(
                 native_type_tag_name(type_tag).into(),
             )),
-            30 => self.serialize_heap_obj_graph(HeapRef(raw as usize), false, nodes, seen, visiting),
+            17 | 30 => self.serialize_heap_obj_graph(HeapRef(raw as usize), false, nodes, seen, visiting),
             t if native_tag_is_exact(t) => {
                 let resolved = self.shared.type_tags.lock().unwrap().resolve(t).cloned();
                 match resolved {
@@ -2765,7 +2900,7 @@ impl NativeRuntime {
                         seen,
                         visiting,
                     ),
-                    _ => Err(RuntimeError::NonSendable(self.type_tag_name(t))),
+                    _ => Err(RuntimeError::NonSendable(self.type_tag_name(t).into_owned())),
                 }
             }
             t if t >= 0x1_0000_0000 => self.serialize_named_heap_obj_graph(
@@ -2844,7 +2979,7 @@ impl NativeRuntime {
         let desc = header_desc_id(unsafe { hr.read_header() });
         match (desc, td.kind.effective()) {
             (BuiltInDescs::NATIVE_RECORD, flisp_ir::TypeDefKind::Record(rec)) => {
-                let (fields, bitmap) = self.native_fields(hr, 0);
+                let (fields, bitmap) = unsafe { self.heap.native_fields(hr) };
                 if fields.len() != rec.fields.len() {
                     visiting.remove(&hr.0);
                     return self.serialize_heap_obj_graph(hr, false, nodes, seen, visiting);
@@ -2864,8 +2999,8 @@ impl NativeRuntime {
                 Ok(SendableVal::NodeRef(idx))
             }
             (BuiltInDescs::NATIVE_SUM, flisp_ir::TypeDefKind::Sum(sum)) => {
-                let tag = unsafe { hr.var_data_ptr().cast::<u64>().read() };
-                let (fields, bitmap) = self.native_fields(hr, 1);
+                let tag = unsafe { hr.payload_ptr().cast::<u64>().read() };
+                let (fields, bitmap) = unsafe { self.heap.native_fields(hr) };
                 let Some(variant) = sum.variants.iter().find(|v| v.tag as u64 == tag) else {
                     visiting.remove(&hr.0);
                     return self.serialize_heap_obj_graph(hr, false, nodes, seen, visiting);
@@ -3008,33 +3143,24 @@ impl NativeRuntime {
             seen.insert(hr.0, idx);
             return Ok(SendableVal::NodeRef(idx));
         }
-        if desc == BuiltInDescs::NATIVE_RECORD {
-            let (fields, bitmap) = self.native_fields(hr, 0);
-            let sfields = self.serialize_native_fields_graph(fields, bitmap, false, nodes, seen, visiting)?;
+        if matches!(desc, BuiltInDescs::NATIVE_RECORD | BuiltInDescs::NATIVE_SUM) {
+            let (words, mask) = unsafe { self.heap.native_fields(hr) };
+            let fields = self.serialize_native_fields_graph(words, &mask, false, nodes, seen, visiting)?;
+            let bitmap = mask.to_vec();
             let idx = nodes.len();
-            nodes.push(SendableVal::Record {
-                fields: sfields,
-                bitmap: bitmap.to_vec(),
-            });
-            seen.insert(hr.0, idx);
-            return Ok(SendableVal::NodeRef(idx));
-        }
-        if desc == BuiltInDescs::NATIVE_SUM {
-            let tag = unsafe { hr.var_data_ptr().cast::<u64>().read() };
-            let (fields, bitmap) = self.native_fields(hr, 1);
-            let sfields = self.serialize_native_fields_graph(fields, bitmap, false, nodes, seen, visiting)?;
-            let idx = nodes.len();
-            nodes.push(SendableVal::Sum {
-                tag,
-                fields: sfields,
-                bitmap: bitmap.to_vec(),
+            nodes.push(if desc == BuiltInDescs::NATIVE_SUM {
+                let tag = unsafe { hr.payload_ptr().cast::<u64>().read() };
+                SendableVal::Sum { tag, fields, bitmap }
+            } else {
+                SendableVal::Record { fields, bitmap }
             });
             seen.insert(hr.0, idx);
             return Ok(SendableVal::NodeRef(idx));
         }
         if allow_closure && desc == BuiltInDescs::NATIVE_CLOSURE {
-            let code_ptr = unsafe { hr.var_data_ptr().cast::<u64>().read() } as usize;
-            let (captures, bitmap) = self.native_fields(hr, 1);
+            let data = unsafe { std::slice::from_raw_parts(hr.var_data_ptr().cast::<u64>(), hr.read_var_len()) };
+            let code_ptr = data[0] as usize;
+            let (captures, bitmap) = data[1..].split_at(native_field_words(data.len() - 1));
             let scaptures = self.serialize_native_fields_graph(captures, bitmap, true, nodes, seen, visiting)?;
             let idx = nodes.len();
             nodes.push(SendableVal::Closure {
@@ -3100,7 +3226,7 @@ impl NativeRuntime {
             words[index] = root.0 as u64;
         }
         self.temp_roots.truncate(roots_base);
-        self.alloc_native_words(desc, prefix, &mut words, bitmap, origin)
+        self.alloc_native_words(desc, prefix, &mut words, bitmap, origin, 0)
     }
 
     /// Materialize a `SendableVal` directly onto this isolate's own GC heap!
@@ -3139,16 +3265,10 @@ impl NativeRuntime {
                     }
                 }
                 let desc = if *references { BuiltInDescs::BUF_REF } else { BuiltInDescs::BUF_U64 };
-                let owner = self.alloc_var_rooted(desc, slots.len(), origin, &mut []);
+                let owner = unsafe { self.alloc_uninit_var_rooted(desc, slots.len(), origin, &mut []) };
                 let destination = owner.var_data_ptr().cast::<u64>();
                 for (i, &slot) in slots.iter().enumerate() {
-                    let word = if *references {
-                        let element = self.temp_roots[base + slot];
-                        self.heap.write_barrier(owner, element);
-                        element.0 as u64
-                    } else {
-                        words[slot]
-                    };
+                    let word = if *references { self.temp_roots[base + slot].0 as u64 } else { words[slot] };
                     unsafe { destination.add(i).write(word); }
                 }
                 self.temp_roots.truncate(base);
@@ -3270,6 +3390,7 @@ impl NativeRuntime {
         let continuation_traces = self.continuation_traces.clone();
         let source_provenance = if continuation_traces.is_some() { self.source_provenance.clone() } else { None };
         let eval_type_defs = self.eval_type_defs.clone();
+        let eval_instances = Arc::clone(&self.eval_instances);
         let eval_type_functions = self.eval_type_functions.clone();
         let eval_protocol_defs = self.eval_protocol_defs.clone();
         let eval_protocol_impls = self.eval_protocol_impls.clone();
@@ -3323,6 +3444,7 @@ impl NativeRuntime {
                 local_frozen_addrs: Vec::new(),
                 next_eval_binding: 0x7000_0000,
                 eval_type_defs,
+                eval_instances,
                 eval_type_functions,
                 eval_protocol_defs,
                 eval_protocol_impls,
@@ -3353,16 +3475,652 @@ impl NativeRuntime {
 
 }
 
-fn native_buffer_descriptor(extra: u64) -> flisp_ir::DescId {
-    match extra & 0xFF {
-        1 => BuiltInDescs::BUF_U8,
-        2 => BuiltInDescs::BUF_PACKED16,
-        4 => BuiltInDescs::BUF_PACKED32,
-        8 if extra & (1 << 8) != 0 => BuiltInDescs::BUF_REF,
-        8 if extra & (1 << 9) != 0 => BuiltInDescs::BUF_F64,
-        8 if extra & (1 << 10) != 0 => BuiltInDescs::BUF_I64,
-        8 => BuiltInDescs::BUF_U64,
-        _ => unreachable!("invalid packed buffer layout"),
+enum StoredString {
+    Literal(usize),
+    Symbol(SymbolId),
+    Argument(usize),
+}
+
+const MAX_FLOAT_BYTES: usize = "-0.".len() + 323 + 17;
+#[derive(Clone, Copy)]
+struct FloatBuffer {
+    bytes: [std::mem::MaybeUninit<u8>; MAX_FLOAT_BYTES],
+    len: usize,
+}
+
+impl FloatBuffer {
+    const EMPTY: Self = Self { bytes: [std::mem::MaybeUninit::uninit(); MAX_FLOAT_BYTES], len: 0 };
+}
+
+impl std::fmt::Write for FloatBuffer {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let end = self.len + text.len();
+        self.bytes[self.len..end].write_copy_of_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScalarText<'a> {
+    Number(Decimal),
+    Fixed(Decimal, u32),
+    Bytes(&'a [u8]),
+    Character(char),
+}
+
+impl<'a> ScalarText<'a> {
+    #[inline]
+    fn from_tag(value: u64, tag: u64, buffer: &'a mut FloatBuffer) -> Self {
+        match tag {
+            2 => Self::Bytes(if value == 0 { b"false" } else { b"true" }),
+            3 => Self::Character(char::from_u32(value as u32).unwrap_or(char::REPLACEMENT_CHARACTER)),
+            7 | 12 => Self::Number(Decimal::from_tag(value, tag)),
+            15 => Self::float(f64::from_bits(value), buffer),
+            _ => unreachable!("invalid scalar text tag {tag}"),
+        }
+    }
+
+    #[inline]
+    fn float(value: f64, buffer: &'a mut FloatBuffer) -> Self {
+        let magnitude = value.abs();
+        if magnitude <= (1u64 << f64::MANTISSA_DIGITS) as f64 {
+            let integer = magnitude as i64;
+            if integer as f64 == magnitude {
+                return Self::Number(Decimal::from_magnitude(integer as u64, value.is_sign_negative()));
+            }
+            if magnitude < 1e9 {
+                let scaled = magnitude * 1e6;
+                let units = scaled as i64;
+                if units as f64 == scaled && scaled / 1e6 == magnitude {
+                    let mut units = units as u64;
+                    let mut places = 6;
+                    for (factor, count) in [(10_000, 4), (100, 2), (10, 1)] {
+                        if units.is_multiple_of(factor) {
+                            units /= factor;
+                            places -= count;
+                        }
+                    }
+                    return Self::Fixed(Decimal::from_magnitude(units, value.is_sign_negative()), places);
+                }
+            }
+        }
+        Self::full_float(value, buffer)
+    }
+
+    #[inline(never)]
+    fn full_float(value: f64, buffer: &'a mut FloatBuffer) -> Self {
+        std::fmt::write(buffer, format_args!("{value}")).expect("writing to the float buffer is infallible");
+        Self::Bytes(unsafe { std::slice::from_raw_parts(buffer.bytes.as_ptr().cast(), buffer.len) })
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::Number(n) => n.len(),
+            Self::Fixed(n, places) => n.digits.max(places + 1) as usize + 1 + usize::from(n.negative),
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Character(ch) => ch.len_utf8(),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write(self, dst: *mut u8) {
+        unsafe {
+            match self {
+                Self::Number(n) => n.write(dst),
+                Self::Fixed(n, places) if n.digits > places => {
+                    n.write(dst);
+                    let point = dst.add(n.len() - places as usize);
+                    std::ptr::copy(point, point.add(1), places as usize);
+                    point.write(b'.');
+                }
+                Self::Fixed(n, places) => {
+                    if n.negative { dst.write(b'-'); }
+                    let start = dst.add(usize::from(n.negative));
+                    let zeros = (places - n.digits) as usize;
+                    start.write(b'0');
+                    start.add(1).write(b'.');
+                    start.add(2).write_bytes(b'0', zeros);
+                    Decimal { negative: false, ..n }.write(start.add(2 + zeros));
+                }
+                Self::Bytes(bytes) => move_bytes(bytes.as_ptr(), dst, bytes.len()),
+                Self::Character(ch) => {
+                    let mut bytes = [0; 4];
+                    let text = ch.encode_utf8(&mut bytes);
+                    std::ptr::copy_nonoverlapping(text.as_ptr(), dst, text.len());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Decimal {
+    magnitude: u64,
+    digits: u32,
+    negative: bool,
+}
+
+impl Decimal {
+    #[inline]
+    fn new(value: u64, signed: bool) -> Self {
+        let negative = signed && (value as i64) < 0;
+        let magnitude = if negative { value.wrapping_neg() } else { value };
+        Self::from_magnitude(magnitude, negative)
+    }
+
+    #[inline]
+    fn from_magnitude(magnitude: u64, negative: bool) -> Self {
+        const DIGIT_BIAS: [u128; 64] = {
+            let mut bias = [0; 64];
+            let mut bit = 0;
+            while bit < bias.len() {
+                let digits = (1u64 << bit).ilog10() + 1;
+                bias[bit] = ((digits as u128 + 1) << 64) - 10u128.pow(digits);
+                bit += 1;
+            }
+            bias
+        };
+        let bias = DIGIT_BIAS[(magnitude | 1).ilog2() as usize];
+        let digits = ((bias + magnitude as u128) >> 64) as u32;
+        Self { magnitude, digits, negative }
+    }
+
+    #[inline]
+    fn from_tag(value: u64, tag: u64) -> Self {
+        match tag {
+            7 => Self::new(value, true),
+            12 => Self::new(value, false),
+            _ => unreachable!("invalid hosted concatenation tag {tag}"),
+        }
+    }
+
+    fn len(self) -> usize {
+        self.digits as usize + usize::from(self.negative)
+    }
+
+    #[inline(always)]
+    unsafe fn write(self, dst: *mut u8) {
+        const PAIRS: [[u8; 2]; 100] = {
+            let mut table = [[0; 2]; 100];
+            let mut i = 0;
+            while i < table.len() {
+                table[i] = [b'0' + (i / 10) as u8, b'0' + (i % 10) as u8];
+                i += 1;
+            }
+            table
+        };
+        let out = unsafe { std::slice::from_raw_parts_mut(dst.cast::<std::mem::MaybeUninit<u8>>(), self.len()) };
+        let digits = if self.negative {
+            out[0].write(b'-');
+            &mut out[1..]
+        } else {
+            out
+        };
+        let quad = |dst: &mut [std::mem::MaybeUninit<u8>; 4], value: u32| {
+            dst[..2].write_copy_of_slice(&PAIRS[(value / 100) as usize]);
+            dst[2..].write_copy_of_slice(&PAIRS[(value % 100) as usize]);
+        };
+        let mut n = self.magnitude;
+        let (head, blocks) = digits.as_rchunks_mut::<8>();
+        for block in blocks.iter_mut().rev() {
+            let r = (n % 100_000_000) as u32;
+            n /= 100_000_000;
+            let [left, right] = block.as_chunks_mut::<4>().0 else { unreachable!() };
+            quad(left, r / 10_000);
+            quad(right, r % 10_000);
+        }
+        let mut n = n as u32;
+        let (head, quads) = head.as_rchunks_mut::<4>();
+        if let [last] = quads {
+            quad(last, n % 10_000);
+            n /= 10_000;
+        }
+        let (first, pairs) = head.as_rchunks_mut::<2>();
+        if let [pair] = pairs {
+            pair.write_copy_of_slice(&PAIRS[(n % 100) as usize]);
+            n /= 100;
+        }
+        if let [digit] = first {
+            digit.write(b'0' + n as u8);
+        }
+    }
+}
+
+#[inline]
+fn decimal_sign(bytes: &[u8]) -> (bool, &[u8]) {
+    match bytes {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        bytes => (false, bytes),
+    }
+}
+
+fn scale_decimal(mantissa: u64, scale: i32) -> Option<f64> {
+    use flisp_codegen::runtime_abi::{MAX_DECIMAL_SCALE, MIN_DECIMAL_SCALE, decimal_binary_exponent, normalized_decimal_power};
+    if mantissa == 0 || scale < MIN_DECIMAL_SCALE { return Some(0.0); }
+    if scale > MAX_DECIMAL_SCALE { return Some(f64::INFINITY); }
+    let zeros = mantissa.leading_zeros();
+    let power = normalized_decimal_power(scale);
+    let normalized = mantissa << zeros;
+    let product = u128::from(normalized) * u128::from(power);
+    let high = (product >> 64) as u64;
+    let top = (high >> 63) as i32;
+    let exponent = decimal_binary_exponent(scale) + 63 - zeros as i32 + top;
+    if exponent > 1023 { return Some(f64::INFINITY); }
+    if exponent < -1075 { return None; }
+    let guard = 9 + top + (-1022 - exponent).max(0);
+    let halfway = 1 << guard;
+    let discarded = high & (halfway | (halfway - 1));
+    let up = if discarded == halfway {
+        product as u64 != 0 || !(0..=27).contains(&scale) || high & (halfway << 1) != 0
+    } else if discarded == halfway - 1 && (product as u64).checked_add(normalized).is_none() {
+        return None;
+    } else {
+        discarded > halfway
+    };
+    let rounded = ((high >> guard) >> 1) + u64::from(up);
+    Some(f64::from_bits((((exponent + 1022).max(0) as u64) << 52) + rounded))
+}
+
+#[inline]
+fn skip_decimal_zeros(mut bytes: &[u8]) -> &[u8] {
+    while let Some((group, rest)) = bytes.split_first_chunk::<16>() {
+        if group != &[b'0'; 16] { break; }
+        bytes = rest;
+    }
+    while let [b'0', rest @ ..] = bytes { bytes = rest; }
+    bytes
+}
+
+#[inline]
+fn parse_short_float(text: &str) -> Option<f64> {
+    let (negative, bytes) = decimal_sign(text.as_bytes());
+    let digits = if bytes.len() > 19 { skip_decimal_zeros(bytes) } else { bytes };
+    let (mut mantissa, mut rest) = decimal_prefix(digits, 0, 19);
+    let integer_digits = digits.len() - rest.len();
+    let has_integer = bytes.len() != rest.len();
+    let mut scale = 0i32;
+    if integer_digits == 19 {
+        let tail = skip_decimal_zeros(rest);
+        scale = i32::try_from(rest.len() - tail.len()).ok()?;
+        rest = tail;
+    }
+    if let [b'.', fraction @ ..] = rest {
+        let remaining = if mantissa == 0 { 19 } else { 19 - integer_digits };
+        let digits = if mantissa == 0 && fraction.len() > 19 { skip_decimal_zeros(fraction) } else { fraction };
+        (mantissa, rest) = decimal_prefix(digits, mantissa, remaining);
+        let places = fraction.len() - rest.len();
+        if !has_integer && places == 0 { return None; }
+        scale -= i32::try_from(places).ok()?;
+        if digits.len() - rest.len() == remaining { rest = skip_decimal_zeros(rest); }
+    } else if !has_integer {
+        return None;
+    }
+    if let [b'e' | b'E', exponent @ ..] = rest {
+        let (subtract, exponent) = decimal_sign(exponent);
+        let exponent = if exponent.len() > 3 {
+            let rest = skip_decimal_zeros(exponent);
+            if rest.is_empty() { b"0" } else { rest }
+        } else { exponent };
+        let exponent = match *exponent {
+            [a @ b'0'..=b'9'] => i32::from(a - b'0'),
+            [a @ b'0'..=b'9', b @ b'0'..=b'9'] => i32::from((a - b'0') * 10 + (b - b'0')),
+            [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9'] => {
+                i32::from(a - b'0') * 100 + i32::from((b - b'0') * 10 + (c - b'0'))
+            }
+            _ => return None,
+        };
+        scale = scale.checked_add(if subtract { -exponent } else { exponent })?;
+    } else if !rest.is_empty() {
+        return None;
+    }
+    let n = mantissa as f64;
+    let magnitude = if scale == 0 {
+        n
+    } else if let Some(&power) = EXACT_POW10.get(scale.unsigned_abs() as usize)
+        && (mantissa <= 1 << f64::MANTISSA_DIGITS || n as u64 == mantissa)
+    {
+        if scale < 0 { n / power } else { n * power }
+    } else {
+        scale_decimal(mantissa, scale)?
+    };
+    Some(if negative { -magnitude } else { magnitude })
+}
+
+fn parse_signed_decimal(text: &str) -> Option<i64> {
+    let (negative, digits) = decimal_sign(text.as_bytes());
+    if digits.is_empty() { return None; }
+    let digits = if digits.len() > 19 {
+        let (padding, significant) = digits.split_at(digits.len() - 19);
+        let (lines, tail) = padding.as_chunks::<64>();
+        let (blocks, tail) = tail.as_chunks::<16>();
+        if lines.iter().any(|line| *line != [b'0'; 64])
+            || blocks.iter().any(|block| *block != [b'0'; 16])
+            || tail.iter().any(|&b| b != b'0')
+        {
+            return None;
+        }
+        significant
+    } else {
+        digits
+    };
+    let (magnitude, []) = decimal_prefix(digits, 0, 19) else { return None };
+    if magnitude > i64::MAX as u64 + u64::from(negative) { return None; }
+    Some(if negative { magnitude.wrapping_neg() as i64 } else { magnitude as i64 })
+}
+
+#[inline]
+fn decimal_prefix(input: &[u8], mut magnitude: u64, limit: usize) -> (u64, &[u8]) {
+    let end = input.len().min(limit);
+    let mut digits = &input[..end];
+    while let Some((block, rest)) = digits.split_first_chunk::<8>() {
+        let bytes = u64::from_le_bytes(*block);
+        let lanes = bytes.wrapping_sub(0x3030_3030_3030_3030);
+        if (lanes | bytes.wrapping_add(0x4646_4646_4646_4646)) & 0x8080_8080_8080_8080 != 0 {
+            break;
+        }
+        let pairs = lanes * 10 + (lanes >> 8);
+        let mask = 0x0000_00ff_0000_00ff;
+        let even = (pairs & mask).wrapping_mul((1_000_000 << 32) | 100);
+        let odd = ((pairs >> 16) & mask).wrapping_mul((10_000 << 32) | 1);
+        magnitude = magnitude * 100_000_000 + (even.wrapping_add(odd) >> 32);
+        digits = rest;
+    }
+    if let Some((block, rest)) = digits.split_first_chunk::<4>() {
+        let bytes = u32::from_le_bytes(*block);
+        let lanes = bytes.wrapping_sub(0x3030_3030);
+        if (lanes | bytes.wrapping_add(0x4646_4646)) & 0x8080_8080 == 0 {
+            let pairs = lanes * 10 + (lanes >> 8);
+            let quad = (pairs & 0xff) * 100 + ((pairs >> 16) & 0xff);
+            magnitude = magnitude * 10_000 + u64::from(quad);
+            digits = rest;
+        }
+    }
+    while let Some((&byte, rest)) = digits.split_first() {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 { break; }
+        magnitude = magnitude * 10 + u64::from(digit);
+        digits = rest;
+    }
+    (magnitude, &input[end - digits.len()..])
+}
+
+#[inline(always)]
+fn string_part<'a>(
+    heap: &'a Heap, pool: &'a [String], value: u64, tag: u64, bounds: &mut &[u64],
+) -> Result<(usize, &'a str), RuntimeError> {
+    let mut text = if tag & POOL_STRING != 0 { &pool[value as usize] } else { heap.read_string(HeapRef(value as usize)) };
+    let mut start = 0;
+    if tag & STRING_RANGE != 0 {
+        let (range, rest) = bounds.split_at(2);
+        *bounds = rest;
+        start = range[0] as usize;
+        let end = range[1] as usize;
+        text = text.get(start..end).ok_or(RuntimeError::BoundsOutOfRange { index: end, len: text.len() })?;
+    }
+    if tag & TRIM_STRING != 0 {
+        let (skip, trimmed) = trimmed_text(text);
+        start += skip;
+        text = trimmed;
+    }
+    Ok((start, text))
+}
+
+#[inline]
+fn trimmed_text(text: &str) -> (usize, &str) {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || (bytes[0].is_ascii_graphic() & bytes[bytes.len() - 1].is_ascii_graphic()) {
+        return (0, text);
+    }
+    let mut tail = text.trim_ascii_start();
+    if matches!(tail.as_bytes().first(), Some(0x0b | 0x80..=0xff)) {
+        tail = tail.trim_start();
+    }
+    let mut body = tail.trim_ascii_end();
+    if matches!(body.as_bytes().last(), Some(0x0b | 0x80..=0xff)) {
+        body = body.trim_end();
+    }
+    (text.len() - tail.len(), body)
+}
+
+#[inline]
+unsafe fn move_elements(
+    src: *const u8, count: usize, dst: *mut u8, capacity: usize, stride: usize,
+) -> Result<(), RuntimeError> {
+    if count > capacity {
+        return Err(RuntimeError::BoundsOutOfRange { index: count, len: capacity });
+    }
+    if !std::ptr::eq(src, dst) && count != 0 {
+        unsafe { move_bytes(src, dst, count * stride) };
+    }
+    Ok(())
+}
+
+#[inline]
+unsafe fn move_bytes(src: *const u8, dst: *mut u8, len: usize) {
+    #[inline]
+    unsafe fn ends<const N: usize>(src: *const u8, dst: *mut u8, len: usize) {
+        unsafe {
+            let head = src.cast::<[u8; N]>().read_unaligned();
+            let tail = src.add(len - N).cast::<[u8; N]>().read_unaligned();
+            dst.cast::<[u8; N]>().write_unaligned(head);
+            dst.add(len - N).cast::<[u8; N]>().write_unaligned(tail);
+        }
+    }
+    unsafe {
+        match len {
+            0 => {}
+            1 => dst.write(src.read()),
+            2..=3 => ends::<2>(src, dst, len),
+            4..=7 => ends::<4>(src, dst, len),
+            8..=15 => ends::<8>(src, dst, len),
+            16..=32 => ends::<16>(src, dst, len),
+            _ => std::ptr::copy(src, dst, len),
+        }
+    }
+}
+
+#[inline]
+fn zero_byte_candidates(word: u64) -> u64 {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn short_equal(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    match b.len() {
+        2..=4 => a.first_chunk::<2>() == b.first_chunk() && a.last_chunk::<2>() == b.last_chunk(),
+        5..=8 => a.first_chunk::<4>() == b.first_chunk() && a.last_chunk::<4>() == b.last_chunk(),
+        9..=16 => a.first_chunk::<8>() == b.first_chunk() && a.last_chunk::<8>() == b.last_chunk(),
+        _ => unreachable!(),
+    }
+}
+
+fn find_short(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let last = haystack.len().checked_sub(needle.len())?;
+    #[cfg(target_arch = "x86_64")]
+    if last >= 15 {
+        if last >= 31 && is_x86_feature_detected!("avx2") {
+            return unsafe { find_avx2(haystack, needle) };
+        }
+        use std::arch::x86_64::{_mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+        let matches = |at: usize, byte: u8| unsafe {
+            let block = _mm_loadu_si128(haystack.as_ptr().add(at).cast());
+            _mm_cmpeq_epi8(block, _mm_set1_epi8(byte as i8))
+        };
+        return search_candidates::<16>(haystack, needle, |i, a, j, b| unsafe {
+            _mm_movemask_epi8(_mm_and_si128(matches(i, a), matches(j, b))) as u32
+        });
+    }
+    if last < 7 {
+        return haystack.windows(needle.len()).position(|part| short_equal(part, needle));
+    }
+    let first = needle[0];
+    let offset = needle.iter().rposition(|&b| b != first).unwrap_or(needle.len() - 1);
+    let head = u64::from_le_bytes([first; 8]);
+    let tail = u64::from_le_bytes([needle[offset]; 8]);
+    let word = |at: usize| u64::from_le_bytes(*haystack[at..].first_chunk().unwrap());
+    let mut start = 0;
+    loop {
+        let mut candidates = zero_byte_candidates((word(start) ^ head) | (word(start + offset) ^ tail));
+        while candidates != 0 {
+            let i = start + candidates.trailing_zeros() as usize / 8;
+            if needle.len() == 2 || short_equal(&haystack[i..i + needle.len()], needle) { return Some(i); }
+            candidates &= candidates - 1;
+        }
+        if start == last - 7 { return None; }
+        start = (start + 8).min(last - 7);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_avx2(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_set1_epi8,
+    };
+    let matches = |at: usize, byte: u8| {
+        let block = unsafe { _mm256_loadu_si256(haystack.as_ptr().add(at).cast()) };
+        _mm256_cmpeq_epi8(block, _mm256_set1_epi8(byte as i8))
+    };
+    search_candidates::<32>(haystack, needle, |i, a, j, b| {
+        _mm256_movemask_epi8(_mm256_and_si256(matches(i, a), matches(j, b))) as u32
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn search_candidates<const N: usize>(
+    haystack: &[u8], needle: &[u8], mask: impl Fn(usize, u8, usize, u8) -> u32,
+) -> Option<usize> {
+    debug_assert!((2..=16).contains(&needle.len()) && haystack.len() >= needle.len() + N - 1);
+    let first = needle[0];
+    let Some(offset) = needle.iter().rposition(|&b| b != first) else {
+        let shifts = [1, 2, 4, 8].map(|width| width.min(needle.len().saturating_sub(width)));
+        let width = if haystack.len() >= 2 * N { 2 * N } else { N };
+        let run = |at| {
+            let mut bits = u64::from(mask(at, first, at, first));
+            if width > N { bits |= u64::from(mask(at + N, first, at + N, first)) << N; }
+            for shift in shifts { bits &= bits >> shift; }
+            (bits != 0).then(|| at + bits.trailing_zeros() as usize)
+        };
+        let end = haystack.len() - width;
+        let mut at = 0;
+        while at < end {
+            if let Some(i) = run(at) { return Some(i); }
+            at += width + 1 - needle.len();
+        }
+        return run(end);
+    };
+    let second = needle[offset];
+    let probe = |at| mask(at, first, at + offset, second);
+    let end = haystack.len() - needle.len() + 1 - N;
+    let mut at = 0;
+    loop {
+        let mut bits = loop {
+            if at >= end {
+                let overlap = at - end;
+                at = end;
+                break probe(end) & (u32::MAX << overlap);
+            }
+            let bits = probe(at);
+            if bits != 0 { break bits; }
+            at += N;
+        };
+        if bits == 0 { return None; }
+        if needle.len() == 2 || bits.is_power_of_two() {
+            let i = at + bits.trailing_zeros() as usize;
+            if needle.len() == 2 || short_equal(&haystack[i..i + needle.len()], needle) { return Some(i); }
+        } else {
+            for (j, &byte) in needle.iter().enumerate().skip(1) {
+                bits &= mask(at + j, byte, at + j, byte);
+                if bits == 0 { break; }
+            }
+            if bits != 0 { return Some(at + bits.trailing_zeros() as usize); }
+        }
+        if at == end { return None; }
+        at += N;
+    }
+}
+
+#[inline]
+fn find_ascii(text: &str, byte: u8) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match bytes.len() {
+        0..=7 => bytes.iter().position(|&b| b == byte),
+        8..=16 => {
+            let needle = u64::from_le_bytes([byte; 8]);
+            let first = |chunk| {
+                let diff = u64::from_le_bytes(chunk) ^ needle;
+                let hits = zero_byte_candidates(diff);
+                (hits != 0).then(|| hits.trailing_zeros() as usize / 8)
+            };
+            first(*bytes.first_chunk().unwrap()).or_else(|| {
+                first(*bytes.last_chunk().unwrap()).map(|i| bytes.len() - 8 + i)
+            })
+        }
+        _ => text.find(char::from(byte)),
+    }
+}
+
+fn short_ascii(bytes: &[u8]) -> bool {
+    match bytes.len() {
+        17..=32 => {
+            let head = u128::from_ne_bytes(*bytes.first_chunk().unwrap());
+            let tail = u128::from_ne_bytes(*bytes.last_chunk().unwrap());
+            (head | tail) & u128::from_ne_bytes([0x80; 16]) == 0
+        }
+        8..=16 => {
+            let head = u64::from_ne_bytes(*bytes.first_chunk().unwrap());
+            let tail = u64::from_ne_bytes(*bytes.last_chunk().unwrap());
+            (head | tail) & 0x8080_8080_8080_8080 == 0
+        }
+        4..=7 => {
+            let head = u32::from_ne_bytes(*bytes.first_chunk().unwrap());
+            let tail = u32::from_ne_bytes(*bytes.last_chunk().unwrap());
+            (head | tail) & 0x8080_8080 == 0
+        }
+        0..=3 => bytes.iter().all(u8::is_ascii),
+        _ => false,
+    }
+}
+
+#[inline]
+unsafe fn float_equal<T: Copy + PartialEq, const N: usize>(left: *const u8, right: *const u8, len: usize) -> bool {
+    let a = left.cast::<T>();
+    let b = right.cast::<T>();
+    let mut i = 0;
+    while len - i >= N {
+        let (x, y) = unsafe { (a.add(i).cast::<[T; N]>().read_unaligned(), b.add(i).cast::<[T; N]>().read_unaligned()) };
+        let mut same = true;
+        for j in 0..N { same &= x[j] == y[j]; }
+        if !same { return false; }
+        i += N;
+    }
+    (i..len).all(|j| unsafe { a.add(j).read_unaligned() == b.add(j).read_unaligned() })
+}
+
+unsafe fn fill_packed(data: *mut u8, len: usize, stride: usize, value: u64) {
+    unsafe fn fill<const N: usize>(data: *mut u8, len: usize, word: [u8; N]) {
+        if word == [word[0]; N] {
+            unsafe { data.write_bytes(word[0], len * N) };
+        } else {
+            let words = data.cast::<[u8; N]>();
+            for i in 0..len {
+                unsafe { words.add(i).write(word) };
+            }
+        }
+    }
+    unsafe {
+        match stride {
+            1 => data.write_bytes(value as u8, len),
+            2 => fill(data, len, (value as u16).to_ne_bytes()),
+            4 => fill(data, len, (value as u32).to_ne_bytes()),
+            8 => fill(data, len, value.to_ne_bytes()),
+            _ => unreachable!("invalid packed buffer layout"),
+        }
     }
 }
 
@@ -3382,12 +4140,13 @@ fn elem_kind_from_ty(ty: &Type) -> ElemKind {
 // `extern "C"` Runtime Entry Points Called Directly by Native x86-64 Code
 // ===========================================================================
 
-unsafe extern "C" fn rt_shadow_push(frame: *mut GcShadowFrame) {
+unsafe extern "C" fn rt_shadow_push(frame: *mut GcShadowFrame) -> *mut flisp_gc::nursery::AllocationWindow {
     let rt = unsafe { active_rt() };
-    unsafe {
-        (*frame).prev = rt.shadow_top;
+    if !frame.is_null() {
+        unsafe { (*frame).prev = rt.shadow_top };
+        rt.shadow_top = frame;
     }
-    rt.shadow_top = frame;
+    rt.heap.allocation_window()
 }
 
 unsafe extern "C" fn rt_shadow_pop() {
@@ -3401,14 +4160,14 @@ unsafe extern "C" fn rt_alloc_record(
     num_fields: u64,
     bitmap_ptr: *const u64,
     fields_ptr: *mut u64,
-    site: u32,
+    site: u64,
 ) -> u64 {
     let rt = unsafe { active_rt() };
     let n = num_fields as usize;
     let bw = native_bitmap_words(n);
     let fields = if n == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(fields_ptr, n) } };
     let bitmap = if bw == 0 { &[] } else { unsafe { std::slice::from_raw_parts(bitmap_ptr, bw) } };
-    rt.alloc_native_words(BuiltInDescs::NATIVE_RECORD, &[], fields, bitmap, OriginId(site))
+    rt.alloc_native_words(BuiltInDescs::NATIVE_RECORD, &[], fields, bitmap, OriginId(site as u32), (site >> 32) as u32)
 }
 
 unsafe extern "C" fn rt_alloc_sum(
@@ -3416,14 +4175,14 @@ unsafe extern "C" fn rt_alloc_sum(
     num_fields: u64,
     bitmap_ptr: *const u64,
     fields_ptr: *mut u64,
-    site: u32,
+    site: u64,
 ) -> u64 {
     let rt = unsafe { active_rt() };
     let n = num_fields as usize;
     let bw = native_bitmap_words(n);
     let fields = if n == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(fields_ptr, n) } };
     let bitmap = if bw == 0 { &[] } else { unsafe { std::slice::from_raw_parts(bitmap_ptr, bw) } };
-    rt.alloc_native_words(BuiltInDescs::NATIVE_SUM, &[tag], fields, bitmap, OriginId(site))
+    rt.alloc_native_words(BuiltInDescs::NATIVE_SUM, &[tag], fields, bitmap, OriginId(site as u32), (site >> 32) as u32)
 }
 
 unsafe extern "C" fn rt_alloc_closure(
@@ -3438,7 +4197,7 @@ unsafe extern "C" fn rt_alloc_closure(
     let bw = native_bitmap_words(n);
     let captures = if n == 0 { &mut [] } else { unsafe { std::slice::from_raw_parts_mut(caps_ptr, n) } };
     let bitmap = if bw == 0 { &[] } else { unsafe { std::slice::from_raw_parts(bitmap_ptr, bw) } };
-    rt.alloc_native_words(BuiltInDescs::NATIVE_CLOSURE, &[code_ptr], captures, bitmap, OriginId(site))
+    rt.alloc_native_words(BuiltInDescs::NATIVE_CLOSURE, &[code_ptr], captures, bitmap, OriginId(site), 0)
 }
 
 unsafe extern "C" fn rt_patch_closure(closure: u64, idx: u64, value: u64) {
@@ -3466,10 +4225,10 @@ unsafe extern "C" fn rt_alloc_string_raw(ptr: *const u8, len: usize) -> u64 {
     rt.alloc_string_rooted(s, OriginId::DUMMY).0 as u64
 }
 
-unsafe extern "C" fn rt_write_barrier(owner: u64, val: u64) {
+unsafe extern "C" fn rt_write_barrier(owner: u64, val: u64, slot: usize) {
     let rt = unsafe { active_rt() };
     rt.heap
-        .write_barrier(HeapRef(owner as usize), HeapRef(val as usize));
+        .write_barrier_at(HeapRef(owner as usize), HeapRef(val as usize), slot);
 }
 
 unsafe extern "C" fn rt_load_global(bid: u64) -> u64 {
@@ -3484,8 +4243,7 @@ unsafe extern "C" fn rt_store_global(bid: u64, val: u64, is_ref: u64) {
 
 unsafe extern "C" fn rt_const_string(idx: u64, site: u32) -> u64 {
     let rt = unsafe { active_rt() };
-    let s = rt.const_strings[idx as usize].clone();
-    rt.alloc_string_rooted(&s, OriginId(site)).0 as u64
+    rt.alloc_stored_string(StoredString::Literal(idx as usize), OriginId(site)).0 as u64
 }
 
 unsafe extern "C" fn rt_const_bigint(idx: u64) -> u64 {
@@ -4001,8 +4759,8 @@ unsafe extern "C" fn rt_raise_trap(trap_code: u64, detail: u64, context: u64) ->
             len: context as usize,
         },
         x if x == NativeTrapCode::TypeMismatch as u32 => RuntimeError::TypeMismatch {
-            expected: rt.type_tag_name(detail),
-            found: rt.type_tag_name(context),
+            expected: rt.type_tag_name(detail).into_owned(),
+            found: rt.type_tag_name(context).into_owned(),
         },
         x if x == NativeTrapCode::InvalidUnicodeScalar as u32 => {
             RuntimeError::Arithmetic("invalid Unicode scalar".into())
@@ -4052,7 +4810,205 @@ fn dispatch_intrinsic(
     origin: OriginId,
 ) -> Result<u64, RuntimeError> {
     use Intrinsic::*;
+    use flisp_codegen::runtime_abi::{VIEW_FIRST, VIEW_RANGE, VIEW_SECOND};
     let out: u64 = match op {
+        BufNewZeroed | BufNew => {
+            let len = args[0] as usize;
+            let stride = (extra & 0xFF) as usize;
+            rt.check_packed_allocation(len, stride)?;
+            let desc = native_buffer_descriptor(extra);
+            if op == BufNewZeroed || args[1] == 0 {
+                rt.alloc_var_rooted(desc, len, origin, &mut []).0 as u64
+            } else {
+                let is_ref = desc == BuiltInDescs::BUF_REF;
+                let mut reference = HeapRef(args[1] as usize);
+                let roots = if is_ref { std::slice::from_mut(&mut reference) } else { &mut [] };
+                let buf = unsafe { rt.alloc_uninit_var_rooted(desc, len, origin, roots) };
+                let value = if is_ref { reference.0 as u64 } else { args[1] };
+                unsafe { fill_packed(buf.var_data_ptr(), len, stride, value) };
+                buf.0 as u64
+            }
+        }
+        BufAsSlice | BufAsReadSlice | FrozenAsReadSlice | SliceSub => {
+            let stride = (extra & 0xff) as usize;
+            let tag = match op {
+                FrozenAsReadSlice => 27,
+                SliceSub => extra >> VIEW_FIRST,
+                _ => 26,
+            };
+            let view = rt.packed_view(args[0], tag)?.window(&args[1..], stride)?;
+            rt.alloc_native_slice(view, stride, origin)
+        }
+        SliceCopy | SliceFill if extra < 0x100 => {
+            let dst = unsafe { &*(args[0] as *const NativeSliceObj) };
+            let stride = extra as usize;
+            if op == SliceCopy {
+                let src = unsafe { &*(args[1] as *const NativeSliceObj) };
+                unsafe { move_elements(src.data_ptr, src.len, dst.data_ptr, dst.len, stride)? };
+            } else {
+                unsafe { fill_packed(dst.data_ptr, dst.len, stride, args[1]) };
+            }
+            0
+        }
+        SliceCopy | SliceFill | StructuralEq if op != StructuralEq || (0x1_0000..=0xffff_ffff).contains(&extra) => {
+            let layout = (op == StructuralEq).then(|| PackedEquality::decode(extra & 0xffff).unwrap());
+            let stride = layout.as_ref().map_or((extra & 0xff) as usize, |p| p.stride);
+            let mut ranges = &args[2..];
+            let mut operand = |value, shift: u32| {
+                let kind = (extra >> shift) & 0xff;
+                let bounds = if kind & VIEW_RANGE != 0 {
+                    let (bounds, rest) = ranges.split_at(2);
+                    ranges = rest;
+                    bounds
+                } else { &[] };
+                rt.packed_view(value, kind & !VIEW_RANGE)?.window(bounds, stride)
+            };
+            let dst = operand(args[0], VIEW_FIRST)?;
+            let data = dst.data();
+            if let Some(layout) = layout {
+                let src = operand(args[1], VIEW_SECOND)?;
+                return Ok((dst.len == src.len && NativeRuntime::packed_data_equal(layout, data, src.data(), dst.len)) as u64);
+            }
+            if op == SliceCopy {
+                let src = operand(args[1], VIEW_SECOND)?;
+                let from = src.data();
+                unsafe { move_elements(from, src.len, data, dst.len, stride)? };
+                if extra & (1 << 8) != 0 && from != data && src.len != 0 {
+                    let slots = unsafe { std::slice::from_raw_parts(data.cast::<HeapRef>(), src.len) };
+                    rt.heap.write_barrier_copy(dst.owner, src.owner, from as usize, slots);
+                }
+            } else {
+                unsafe { fill_packed(data, dst.len, stride, args[1]) };
+                if extra & (1 << 8) != 0 {
+                    rt.heap.write_barrier_fill(dst.owner, HeapRef(args[1] as usize), data as usize, dst.len);
+                }
+            }
+            0
+        }
+        StructuralEq if extra == 17 => rt.string_equal(args[0], args[1]) as u64,
+        StructuralEq => (match PackedEquality::decode(extra) {
+            Some(layout) => rt.packed_equal(layout, args[0], args[1]),
+            None => rt.deep_equal(extra, args[0], args[1]),
+        }) as u64,
+        StrSlice | StrTrim | StrToBytes => {
+            let tag = match op {
+                StrSlice => extra | STRING_RANGE,
+                StrTrim => extra | TRIM_STRING,
+                _ => extra,
+            };
+            let source = rt.text_view(args[0], tag, &mut &args[1..])?;
+            let desc = if op == StrToBytes { BuiltInDescs::BUF_U8 } else { BuiltInDescs::STRING };
+            rt.copy_string_bytes(source, desc, origin).0 as u64
+        }
+        StrEq if extra == 0 => rt.string_equal(args[0], args[1]) as u64,
+        StrEq if extra & 0xff == 0 && args[0] == 0 || extra >> 8 == 0 && args[1] == 0 => {
+            let other = usize::from(extra & 0xff == 0);
+            string_part(&rt.heap, &rt.const_strings, args[other], extra >> (other * 8), &mut &args[2..])?;
+            0
+        }
+        StrEq | StrLt | StrContains | StrStartsWith | StrEndsWith | StrIndexOf => {
+            let mut bounds = &args[2..];
+            let (_, a) = string_part(&rt.heap, &rt.const_strings, args[0], extra, &mut bounds)?;
+            let (_, b) = string_part(&rt.heap, &rt.const_strings, args[1], extra >> 8, &mut bounds)?;
+            match op {
+                StrEq => (a == b) as u64,
+                StrLt => (a < b) as u64,
+                StrStartsWith => a.starts_with(b) as u64,
+                StrEndsWith => a.ends_with(b) as u64,
+                StrContains | StrIndexOf if (1..=16).contains(&b.len()) => {
+                    let hit = if b.len() == 1 {
+                        find_ascii(a, b.as_bytes()[0])
+                    } else {
+                        find_short(a.as_bytes(), b.as_bytes())
+                    };
+                    if op == StrContains { hit.is_some() as u64 } else { hit.map_or(u64::MAX, |i| i as u64) }
+                }
+                StrContains => a.contains(b) as u64,
+                StrIndexOf => a.find(b).map_or(u64::MAX, |i| i as u64),
+                _ => unreachable!(),
+            }
+        }
+        StrParseI64 | StrParseF64 => {
+            let (_, s) = string_part(&rt.heap, &rt.const_strings, args[0], extra | TRIM_STRING, &mut &args[1..])?;
+            if op == StrParseI64 {
+                parse_signed_decimal(s)
+                    .ok_or_else(|| RuntimeError::InvalidSyntax(format!("cannot parse `{s}` as I64")))? as u64
+            } else {
+                parse_short_float(s).or_else(|| s.parse().ok())
+                    .ok_or_else(|| RuntimeError::InvalidSyntax(format!("cannot parse `{s}` as F64")))?.to_bits()
+            }
+        }
+        StrCharCount | StrByteLen | StrByteAt | SymIntern => {
+            let arity = if op == StrByteAt { 2 } else { 1 };
+            let (_, s) = string_part(&rt.heap, &rt.const_strings, args[0], extra, &mut &args[arity..])?;
+            match op {
+                StrCharCount => s.chars().count() as u64,
+                StrByteLen => s.len() as u64,
+                StrByteAt => {
+                    let index = args[1] as usize;
+                    u64::from(*s.as_bytes().get(index).ok_or(RuntimeError::BoundsOutOfRange { index, len: s.len() })?)
+                }
+                SymIntern => rt.syms.intern(s).0 as u64,
+                _ => unreachable!(),
+            }
+        }
+        StrFromF64 => rt.string_from_scalar(args[0], 15, origin).0 as u64,
+        StrFromBool => rt.string_from_scalar(args[0], 2, origin).0 as u64,
+        StrFromChar => rt.string_from_scalar(args[0], 3, origin).0 as u64,
+        SymName => {
+            let id = SymbolId(args[0] as u32);
+            rt.alloc_stored_string(StoredString::Symbol(id), origin).0 as u64
+        }
+        StrConcat => match args {
+            &[a, b] if extra & !(POOL_STRING * 0x0101) == 0 => rt.concat_strings::<false>(a, b, extra, &[], origin)?,
+            &[value, text] if matches!(extra, 7 | 12) => {
+                rt.concat_scalar::<true>(HeapRef(text as usize), value, extra, true, origin)?
+            }
+            &[text, value] if matches!(extra, 0x700 | 0xc00) => {
+                rt.concat_scalar::<true>(HeapRef(text as usize), value, extra >> 8, false, origin)?
+            }
+            &[value, text] if matches!(extra, 2 | 3 | 15) => {
+                rt.concat_scalar::<false>(HeapRef(text as usize), value, extra, true, origin)?
+            }
+            &[text, value] if matches!(extra, 0x200 | 0x300 | 0xf00) => {
+                rt.concat_scalar::<false>(HeapRef(text as usize), value, extra >> 8, false, origin)?
+            }
+            _ if extra & ((STRING_RANGE | TRIM_STRING) * 0x0101_0101_0101_0101) != 0 => {
+                let ranges = (extra & (STRING_RANGE * 0x0101_0101_0101_0101)).count_ones() as usize;
+                let (parts, bounds) = args.split_at(args.len() - ranges * 2);
+                match parts {
+                    &[a, b] if extra & !((POOL_STRING | STRING_RANGE | TRIM_STRING) * 0x0101) == 0 => {
+                        rt.concat_strings::<true>(a, b, extra, bounds, origin)?
+                    }
+                    [_, _] => rt.concat_parts::<2, true>(parts, extra, bounds, origin)?,
+                    _ => rt.concat_parts::<8, true>(parts, extra, bounds, origin)?,
+                }
+            }
+            [_, _] => rt.concat_parts::<2, false>(args, extra, &[], origin)?,
+            [_, _, _] => rt.concat_parts::<3, false>(args, extra, &[], origin)?,
+            _ => rt.concat_parts::<8, false>(args, extra, &[], origin)?,
+        }.0 as u64,
+        StrFromBytes => rt.string_from_bytes(args, extra, origin)?.0 as u64,
+        StrFromI64 | StrFromU64 => {
+            let number = Decimal::new(args[0], op == StrFromI64);
+            let result = unsafe { rt.alloc_uninit_var_rooted(BuiltInDescs::STRING, number.len(), origin, &mut []) };
+            unsafe { number.write(result.var_data_ptr()) };
+            result.0 as u64
+        }
+        _ => return dispatch_general_intrinsic(rt, op, args, extra, origin),
+    };
+    Ok(out)
+}
+
+fn dispatch_general_intrinsic(
+    rt: &mut NativeRuntime,
+    op: Intrinsic,
+    args: &[u64],
+    extra: u64,
+    origin: OriginId,
+) -> Result<u64, RuntimeError> {
+    use Intrinsic::*;
+    let out = match op {
         // ---- Mutable Cells ----
         CellNew => {
             let is_ref = extra != 0;
@@ -4089,63 +5045,6 @@ fn dispatch_intrinsic(
             0
         }
 
-        // ---- Buffers, Slices & FrozenBuffers ----
-        BufNew => {
-            let len = args[0] as usize;
-            let init = args[1];
-            let stride = (extra & 0xFF) as usize;
-            rt.check_packed_allocation(len, stride)?;
-            let is_ref = ((extra >> 8) & 1) != 0;
-            let desc = native_buffer_descriptor(extra);
-            let mut tmp = if is_ref {
-                [HeapRef(init as usize)]
-            } else {
-                [HeapRef::NULL]
-            };
-            let buf = rt.alloc_var_rooted(desc, len, origin, &mut tmp);
-            let fill_v = if is_ref { tmp[0].0 as u64 } else { init };
-            unsafe {
-                let data = buf.var_data_ptr();
-                if stride == 1 {
-                    std::ptr::write_bytes(data, fill_v as u8, len);
-                } else if stride == 2 {
-                    let p = data as *mut u16;
-                    for i in 0..len {
-                        *p.add(i) = fill_v as u16;
-                    }
-                } else if stride == 4 {
-                    let p = data as *mut u32;
-                    for i in 0..len {
-                        *p.add(i) = fill_v as u32;
-                    }
-                } else {
-                    let p = data as *mut u64;
-                    for i in 0..len {
-                        *p.add(i) = fill_v;
-                    }
-                }
-            }
-            if is_ref && len > 0 {
-                rt.heap.write_barrier(buf, tmp[0]);
-            }
-            buf.0 as u64
-        }
-        BufNewZeroed => {
-            let len = args[0] as usize;
-            let stride = (extra & 0xFF) as usize;
-            rt.check_packed_allocation(len, stride)?;
-            let buf = rt.alloc_var_rooted(native_buffer_descriptor(extra), len, origin, &mut []);
-            unsafe {
-                std::ptr::write_bytes(buf.var_data_ptr(), 0, len * stride);
-            }
-            buf.0 as u64
-        }
-        BufAsSlice | BufAsReadSlice => {
-            let owner = HeapRef(args[0] as usize);
-            let len = unsafe { owner.read_var_len() };
-            let stride = (extra.max(1)) as usize;
-            rt.alloc_native_slice(len, owner.var_data_ptr(), owner, 0, stride, origin)
-        }
         BufFreeze => {
             let mut source = [HeapRef(args[0] as usize)];
             let stride = (extra & 0xff) as usize;
@@ -4158,38 +5057,11 @@ fn dispatch_intrinsic(
                 }))
             } else {
                 let desc = header_desc_id(unsafe { source[0].read_header() });
-                let owner = rt.alloc_var_rooted(desc, len, origin, &mut source);
+                let owner = unsafe { rt.alloc_uninit_var_rooted(desc, len, origin, &mut source) };
                 unsafe { std::ptr::copy_nonoverlapping(source[0].var_data_ptr(), owner.var_data_ptr(), len * stride); }
-                if desc == BuiltInDescs::BUF_REF {
-                    let refs = unsafe { std::slice::from_raw_parts(owner.var_data_ptr().cast::<HeapRef>(), len) };
-                    for &reference in refs { rt.heap.write_barrier(owner, reference); }
-                }
                 FrozenBacking::Local(owner)
             };
             rt.store_frozen(backing, len, stride, tag)
-        }
-        FrozenAsReadSlice => {
-            let Some(fb) = rt.frozen_bufs.get(&args[0]) else {
-                return Err(RuntimeError::TypeMismatch {
-                    expected: "FrozenBuffer".into(),
-                    found: "invalid handle".into(),
-                });
-            };
-            let (len, data_ptr, owner, stride) = (fb.len, fb.data_ptr as *mut u8, fb.owner(), fb.stride);
-            rt.alloc_native_slice(len, data_ptr, owner, 0, stride, origin)
-        }
-        SliceSub => {
-            let src = unsafe { &*(args[0] as *const NativeSliceObj) };
-            let start = args[1] as usize;
-            let end = args[2] as usize;
-            let stride = (extra.max(1)) as usize;
-            let new_byte_off = src.byte_offset + start * stride;
-            let (new_len, data_ptr, owner) = (
-                end - start,
-                unsafe { src.data_ptr.add(start * stride) },
-                src.owner,
-            );
-            rt.alloc_native_slice(new_len, data_ptr, owner, new_byte_off, stride, origin)
         }
 
         // ---- Exact BigInt Arithmetic ----
@@ -4204,11 +5076,14 @@ fn dispatch_intrinsic(
             }
         }
         BigToString => {
-            let s = rt
+            let b = rt
                 .get_bigint(args[0])
-                .ok_or_else(|| RuntimeError::TypeMismatch { expected: "BigInt".into(), found: "invalid handle".into() })?
-                .to_string();
-            rt.alloc_string_rooted(&s, origin).0 as u64
+                .ok_or_else(|| RuntimeError::TypeMismatch { expected: "BigInt".into(), found: "invalid handle".into() })?;
+            if let Some(value) = b.to_i128() {
+                rt.alloc_string_rooted(value.format_into(&mut NumBuffer::new()), origin).0 as u64
+            } else {
+                rt.alloc_string_rooted(&b.to_str_radix(10), origin).0 as u64
+            }
         }
         BigHash => {
             let b = rt
@@ -4533,115 +5408,8 @@ fn dispatch_intrinsic(
             rt.alloc_native_option(res.map(|v| (v, 0)), origin)
         }
 
-        // ---- Strings & Symbols ----
-        StrCharCount => rt.heap.read_string(HeapRef(args[0] as usize)).chars().count() as u64,
-        StrConcat => rt.concat_strings([HeapRef(args[0] as usize), HeapRef(args[1] as usize)], origin)?.0 as u64,
-        StrSlice => {
-            let source = HeapRef(args[0] as usize);
-            let s = rt.heap.read_string(source);
-            let start = args[1] as usize;
-            let end = args[2] as usize;
-            if start > end || end > s.len() || !s.is_char_boundary(start) || !s.is_char_boundary(end)
-            {
-                return Err(RuntimeError::BoundsOutOfRange {
-                    index: end,
-                    len: s.len(),
-                });
-            }
-            rt.copy_string_bytes(source, start..end, BuiltInDescs::STRING, origin).0 as u64
-        }
-        StrEq => {
-            let a = rt.heap.read_string(HeapRef(args[0] as usize));
-            let b = rt.heap.read_string(HeapRef(args[1] as usize));
-            (a == b) as u64
-        }
-        StrLt => {
-            let a = rt.heap.read_string(HeapRef(args[0] as usize));
-            let b = rt.heap.read_string(HeapRef(args[1] as usize));
-            (a < b) as u64
-        }
-        StrContains => {
-            let a = rt.heap.read_string(HeapRef(args[0] as usize));
-            let b = rt.heap.read_string(HeapRef(args[1] as usize));
-            a.contains(b) as u64
-        }
-        StrStartsWith => {
-            let a = rt.heap.read_string(HeapRef(args[0] as usize));
-            let b = rt.heap.read_string(HeapRef(args[1] as usize));
-            a.starts_with(b) as u64
-        }
-        StrEndsWith => {
-            let a = rt.heap.read_string(HeapRef(args[0] as usize));
-            let b = rt.heap.read_string(HeapRef(args[1] as usize));
-            a.ends_with(b) as u64
-        }
-        StrIndexOf => {
-            let a = rt.heap.read_string(HeapRef(args[0] as usize));
-            let b = rt.heap.read_string(HeapRef(args[1] as usize));
-            a.find(b).map(|i| i as i64).unwrap_or(-1) as u64
-        }
-        StrTrim => {
-            let s = rt.heap.read_string(HeapRef(args[0] as usize)).trim().to_owned();
-            rt.alloc_string_rooted(&s, origin).0 as u64
-        }
-        StrParseI64 => {
-            let s = rt.heap.read_string(HeapRef(args[0] as usize)).trim().to_owned();
-            match s.parse::<i64>() {
-                Ok(v) => v as u64,
-                Err(_) => return Err(RuntimeError::InvalidSyntax(format!(
-                    "cannot parse `{s}` as I64"
-                ))),
-            }
-        }
-        StrParseF64 => {
-            let s = rt.heap.read_string(HeapRef(args[0] as usize)).trim().to_owned();
-            match s.parse::<f64>() {
-                Ok(v) => v.to_bits(),
-                Err(_) => return Err(RuntimeError::InvalidSyntax(format!(
-                    "cannot parse `{s}` as F64"
-                ))),
-            }
-        }
-        StrFromI64 => {
-            let s = (args[0] as i64).to_string();
-            rt.alloc_string_rooted(&s, origin).0 as u64
-        }
-        StrFromU64 => {
-            let s = args[0].to_string();
-            rt.alloc_string_rooted(&s, origin).0 as u64
-        }
-        StrFromF64 => {
-            let s = f64::from_bits(args[0]).to_string();
-            rt.alloc_string_rooted(&s, origin).0 as u64
-        }
-        StrFromBool => {
-            let s = if args[0] != 0 { "true" } else { "false" };
-            rt.alloc_string_rooted(s, origin).0 as u64
-        }
-        StrFromChar => {
-            let ch = char::from_u32(args[0] as u32).unwrap_or('\u{FFFD}');
-            let mut buf = [0u8; 4];
-            let s = ch.encode_utf8(&mut buf);
-            rt.alloc_string_rooted(s, origin).0 as u64
-        }
-        StrFromBytes => rt.string_from_bytes(HeapRef(args[0] as usize), extra, origin)?.0 as u64,
-        StrToBytes => {
-            let source = HeapRef(args[0] as usize);
-            let len = rt.heap.read_string(source).len();
-            rt.copy_string_bytes(source, 0..len, BuiltInDescs::BUF_U8, origin).0 as u64
-        }
-        SymName => {
-            let s = rt.syms.resolve(SymbolId(args[0] as u32)).to_owned();
-            rt.alloc_string_rooted(&s, origin).0 as u64
-        }
-        SymIntern => {
-            let s = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            rt.syms.intern(&s).0 as u64
-        }
-
         // ---- Identity & True Deep Structural Equality ----
         Identical => (args[0] == args[1]) as u64,
-        StructuralEq => rt.deep_equal(extra, args[0], args[1]) as u64,
         IdentityHash => rt.heap.identity_hash(HeapRef(args[0] as usize)),
         AnyTypeName => {
             let hr = HeapRef(args[0] as usize);
@@ -4982,34 +5750,30 @@ fn dispatch_intrinsic(
         }
 
         // ---- OS I/O, Streaming Stdout/Stderr, Stdin, Args, Env, Filesystem, Process & TCP ----
-        Print | Println => {
-            let v = rt.decode_tagged(extra, args[0]);
-            let mut s = match v {
-                Value::String(hr) => rt.heap.read_string(hr).to_owned(),
-                other => other.display(&rt.heap, &rt.syms),
+        Print | Println | Eprint | Eprintln => {
+            let suffix = if matches!(op, Println | Eprintln) { "\n" } else { "" };
+            let text = match rt.decode_tagged(extra, args[0]) {
+                Value::String(hr) => std::borrow::Cow::Borrowed(rt.heap.read_string(hr)),
+                other => std::borrow::Cow::Owned(other.display(&rt.heap, &rt.syms)),
             };
-            if op == Println {
-                s.push('\n');
-            }
-            if rt.stream_stdout {
-                print!("{s}");
+            if matches!(op, Eprint | Eprintln) {
+                eprint!("{text}{suffix}");
+                let _ = std::io::stderr().flush();
+            } else if rt.stream_stdout {
+                print!("{text}{suffix}");
                 let _ = std::io::stdout().flush();
             } else {
-                rt.stdout.push(s);
+                let mut output = match text {
+                    std::borrow::Cow::Borrowed(s) => {
+                        let mut out = String::with_capacity(s.len() + suffix.len());
+                        out.push_str(s);
+                        out
+                    }
+                    std::borrow::Cow::Owned(s) => s,
+                };
+                output.push_str(suffix);
+                rt.stdout.push(output);
             }
-            0
-        }
-        Eprint | Eprintln => {
-            let v = rt.decode_tagged(extra, args[0]);
-            let mut s = match v {
-                Value::String(hr) => rt.heap.read_string(hr).to_owned(),
-                other => other.display(&rt.heap, &rt.syms),
-            };
-            if op == Eprintln {
-                s.push('\n');
-            }
-            eprint!("{s}");
-            let _ = std::io::stderr().flush();
             0
         }
         FlushStdout => {
@@ -5044,14 +5808,13 @@ fn dispatch_intrinsic(
                     len: rt.argv.len(),
                 });
             }
-            let s = rt.argv[idx].clone();
-            rt.alloc_string_rooted(&s, origin).0 as u64
+            rt.alloc_stored_string(StoredString::Argument(idx), origin).0 as u64
         }
         EnvGet => {
-            let key = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
+            let key = rt.heap.read_string(HeapRef(args[0] as usize));
             let val = {
                 let _guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
-                std::env::var(&key).unwrap_or_default()
+                std::env::var(key).unwrap_or_default()
             };
             rt.alloc_string_rooted(&val, origin).0 as u64
         }
@@ -5061,8 +5824,8 @@ fn dispatch_intrinsic(
             std::env::var_os(key).is_some() as u64
         }
         EnvSet => {
-            let key = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            let val = rt.heap.read_string(HeapRef(args[1] as usize)).to_owned();
+            let key = rt.heap.read_string(HeapRef(args[0] as usize));
+            let val = rt.heap.read_string(HeapRef(args[1] as usize));
             if key.is_empty() || key.contains('=') || key.contains('\0') || val.contains('\0') {
                 return Err(RuntimeError::Io("env-set!: invalid environment variable name or value".into()));
             }
@@ -5076,22 +5839,22 @@ fn dispatch_intrinsic(
             std::process::exit(args[0] as i32);
         }
         ProcRun => {
-            let cmd = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
+            let cmd = rt.heap.read_string(HeapRef(args[0] as usize));
             let out = {
                 let _guard = ENV_LOCK.read().unwrap_or_else(|e| e.into_inner());
                 if cfg!(windows) {
-                    Command::new("cmd").args(["/C", &cmd]).output()
+                    Command::new("cmd").args(["/C", cmd]).output()
                 } else {
-                    Command::new("sh").args(["-c", &cmd]).output()
+                    Command::new("sh").args(["-c", cmd]).output()
                 }
             };
             match out {
                 Ok(o) => {
                     if o.status.success() {
-                        let s = String::from_utf8_lossy(&o.stdout).into_owned();
+                        let s = String::from_utf8_lossy(&o.stdout);
                         rt.alloc_string_rooted(&s, origin).0 as u64
                     } else {
-                        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+                        let err = String::from_utf8_lossy(&o.stderr);
                         return Err(RuntimeError::Io(format!(
                             "process `{cmd}` exited with {:?}: {err}",
                             o.status.code()
@@ -5105,17 +5868,17 @@ fn dispatch_intrinsic(
             rt.read_file_packed(HeapRef(args[0] as usize), op == FileRead, origin)?.0 as u64
         }
         FileWrite => {
-            let path = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            let content = rt.heap.read_string(HeapRef(args[1] as usize)).to_owned();
-            if let Err(e) = std::fs::write(&path, content) {
+            let path = rt.heap.read_string(HeapRef(args[0] as usize));
+            let content = rt.heap.read_string(HeapRef(args[1] as usize));
+            if let Err(e) = std::fs::write(path, content) {
                 return Err(RuntimeError::Io(format!("write `{path}`: {e}")));
             }
             0
         }
         FileAppend => {
-            let path = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            let content = rt.heap.read_string(HeapRef(args[1] as usize)).to_owned();
-            match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let path = rt.heap.read_string(HeapRef(args[0] as usize));
+            let content = rt.heap.read_string(HeapRef(args[1] as usize));
+            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(content.as_bytes()) {
                         return Err(RuntimeError::Io(format!("append `{path}`: {e}")));
@@ -5130,8 +5893,8 @@ fn dispatch_intrinsic(
             std::path::Path::new(path).exists() as u64
         }
         FileDelete => {
-            let path = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            let p = std::path::Path::new(&path);
+            let path = rt.heap.read_string(HeapRef(args[0] as usize));
+            let p = std::path::Path::new(path);
             let res = if p.is_dir() {
                 std::fs::remove_dir_all(p)
             } else {
@@ -5143,16 +5906,16 @@ fn dispatch_intrinsic(
             0
         }
         FileSize => {
-            let path = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            match std::fs::metadata(&path) {
+            let path = rt.heap.read_string(HeapRef(args[0] as usize));
+            match std::fs::metadata(path) {
                 Ok(m) => m.len(),
                 Err(e) => return Err(RuntimeError::Io(format!("stat `{path}`: {e}"))),
             }
         }
         FileWriteBytes => {
             let path = rt.heap.read_string(HeapRef(args[0] as usize));
-            let bytes = rt.packed_bytes(HeapRef(args[1] as usize), extra);
-            if let Err(e) = std::fs::write(path, bytes) {
+            let view = rt.packed_view(args[1], extra)?.window(&args[2..], 1)?;
+            if let Err(e) = std::fs::write(path, view.bytes()) {
                 return Err(RuntimeError::Io(format!("write-bytes `{path}`: {e}")));
             }
             0
@@ -5160,8 +5923,8 @@ fn dispatch_intrinsic(
         PublishArtifact => {
             use flisp_common::artifact_output::StagedArtifact;
             let path = rt.heap.read_string(HeapRef(args[0] as usize));
-            let bytes = rt.packed_bytes(HeapRef(args[1] as usize), extra);
-            let result = StagedArtifact::write(std::path::Path::new(path), bytes, args[2] != 0)
+            let view = rt.packed_view(args[1], extra)?.window(&args[3..], 1)?;
+            let result = StagedArtifact::write(std::path::Path::new(path), view.bytes(), args[2] != 0)
                 .and_then(StagedArtifact::publish);
             if let Err(error) = result {
                 return Err(RuntimeError::Io(error));
@@ -5227,9 +5990,9 @@ fn dispatch_intrinsic(
             return Err(RuntimeError::Io("internal standalone native intrinsic called in hosted mode".into()));
         }
         DirList => {
-            let path = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
+            let path = rt.heap.read_string(HeapRef(args[0] as usize));
             let mut names = Vec::new();
-            match std::fs::read_dir(&path) {
+            match std::fs::read_dir(path) {
                 Ok(rd) => {
                     for entry in rd.flatten() {
                         names.push(entry.file_name().to_string_lossy().into_owned());
@@ -5256,8 +6019,8 @@ fn dispatch_intrinsic(
             buf.0 as u64
         }
         DirCreate => {
-            let path = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            if let Err(e) = std::fs::create_dir_all(&path) {
+            let path = rt.heap.read_string(HeapRef(args[0] as usize));
+            if let Err(e) = std::fs::create_dir_all(path) {
                 return Err(RuntimeError::Io(format!("dir-create `{path}`: {e}")));
             }
             0
@@ -5275,8 +6038,8 @@ fn dispatch_intrinsic(
             Err(e) => return Err(RuntimeError::Io(format!("cwd: {e}"))),
         },
         TcpListen => {
-            let addr = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            match TcpListener::bind(&addr) {
+            let addr = rt.heap.read_string(HeapRef(args[0] as usize));
+            match TcpListener::bind(addr) {
                 Ok(l) => {
                     let id = rt.shared.alloc_handle();
                     rt.shared.tcp_listeners.lock().unwrap().insert(id, l);
@@ -5301,8 +6064,8 @@ fn dispatch_intrinsic(
             }
         }
         TcpConnect => {
-            let addr = rt.heap.read_string(HeapRef(args[0] as usize)).to_owned();
-            match TcpStream::connect(&addr) {
+            let addr = rt.heap.read_string(HeapRef(args[0] as usize));
+            match TcpStream::connect(addr) {
                 Ok(stream) => {
                     let sid = rt.shared.alloc_handle();
                     rt.shared.tcp_streams.lock().unwrap().insert(sid, stream);
@@ -5327,7 +6090,7 @@ fn dispatch_intrinsic(
             let mut buf = vec![0u8; max_bytes];
             match stream.read(&mut buf) {
                 Ok(n) => {
-                    let s = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let s = String::from_utf8_lossy(&buf[..n]);
                     rt.alloc_string_rooted(&s, origin).0 as u64
                 }
                 Err(e) => return Err(RuntimeError::Io(format!("tcp-read: {e}"))),
@@ -5335,7 +6098,7 @@ fn dispatch_intrinsic(
         }
         TcpWrite => {
             let sid = args[0];
-            let data = rt.heap.read_string(HeapRef(args[1] as usize)).as_bytes().to_vec();
+            let data = rt.heap.read_string(HeapRef(args[1] as usize)).as_bytes();
             let stream_opt = rt
                 .shared
                 .tcp_streams
@@ -5346,7 +6109,7 @@ fn dispatch_intrinsic(
             let Some(mut stream) = stream_opt else {
                 return Err(RuntimeError::Io("invalid tcp stream handle".into()));
             };
-            match stream.write(&data) {
+            match stream.write(data) {
                 Ok(n) => n as u64,
                 Err(e) => return Err(RuntimeError::Io(format!("tcp-write: {e}"))),
             }
@@ -5361,160 +6124,6 @@ fn dispatch_intrinsic(
             }
             0
         }
-        SliceCopy => {
-            let dst = unsafe { &*(args[0] as *const NativeSliceObj) };
-            let src = unsafe { &*(args[1] as *const NativeSliceObj) };
-            let stride = if (extra & 0xFF) != 0 {
-                (extra & 0xFF) as usize
-            } else {
-                dst.stride.max(1)
-            };
-            let is_ref = ((extra >> 8) & 1) != 0;
-            if dst.len < src.len {
-                return Err(RuntimeError::BoundsOutOfRange {
-                    index: src.len,
-                    len: dst.len,
-                });
-            }
-            let bytes = src.len * stride;
-            unsafe {
-                std::ptr::copy(src.data_ptr, dst.data_ptr as *mut u8, bytes);
-            }
-            if is_ref && !dst.owner.is_null() {
-                let ptrs = dst.data_ptr as *const HeapRef;
-                for i in 0..src.len {
-                    let elem = unsafe { *ptrs.add(i) };
-                    if !elem.is_null() {
-                        rt.heap.write_barrier(dst.owner, elem);
-                    }
-                }
-            }
-            0
-        }
-        SliceFill => {
-            let dst = unsafe { &*(args[0] as *const NativeSliceObj) };
-            let val = args[1];
-            let stride = if (extra & 0xFF) != 0 {
-                (extra & 0xFF) as usize
-            } else {
-                dst.stride.max(1)
-            };
-            let is_ref = ((extra >> 8) & 1) != 0;
-            unsafe {
-                let p = dst.data_ptr as *mut u8;
-                match stride {
-                    1 => std::ptr::write_bytes(p, val as u8, dst.len),
-                    2 => {
-                        let q = p as *mut u16;
-                        for i in 0..dst.len { *q.add(i) = val as u16; }
-                    }
-                    4 => {
-                        let q = p as *mut u32;
-                        for i in 0..dst.len { *q.add(i) = val as u32; }
-                    }
-                    _ => {
-                        let q = p as *mut u64;
-                        for i in 0..dst.len { *q.add(i) = val; }
-                    }
-                }
-            }
-            if is_ref && !dst.owner.is_null() && dst.len > 0 {
-                rt.heap.write_barrier(dst.owner, HeapRef(val as usize));
-            }
-            0
-        }
-        ReduceOrdered | ReduceFast => {
-            let container_tag = extra & 0xFF;
-            let elem_tag = (extra >> 8) & 0xFF;
-            let (data_ptr, len) = if matches!(container_tag, 28 | 29) {
-                let sl = unsafe { &*(args[0] as *const NativeSliceObj) };
-                (sl.data_ptr as *const u8, sl.len)
-            } else if container_tag == 27 {
-                if let Some(fb) = rt.frozen_bufs.get(&args[0]) {
-                    (fb.bytes().as_ptr(), fb.len)
-                } else {
-                    let sl = unsafe { &*(args[0] as *const NativeSliceObj) };
-                    (sl.data_ptr as *const u8, sl.len)
-                }
-            } else {
-                let href = HeapRef(args[0] as usize);
-                unsafe { (href.var_data_ptr() as *const u8, href.read_var_len()) }
-            };
-            match elem_tag {
-                14 => {
-                    let mut acc = if args.len() > 1 { f32::from_bits(args[1] as u32) } else { 0.0f32 };
-                    let ptr = data_ptr as *const f32;
-                    for i in 0..len {
-                        acc += unsafe { *ptr.add(i) };
-                    }
-                    acc.to_bits() as u64
-                }
-                4 => {
-                    let mut acc = if args.len() > 1 { args[1] as i8 } else { 0i8 };
-                    let ptr = data_ptr as *const i8;
-                    for i in 0..len {
-                        acc = acc.wrapping_add(unsafe { *ptr.add(i) });
-                    }
-                    acc as i64 as u64
-                }
-                9 => {
-                    let mut acc = if args.len() > 1 { args[1] as u8 } else { 0u8 };
-                    for i in 0..len {
-                        acc = acc.wrapping_add(unsafe { *data_ptr.add(i) });
-                    }
-                    acc as u64
-                }
-                5 => {
-                    let mut acc = if args.len() > 1 { args[1] as i16 } else { 0i16 };
-                    let ptr = data_ptr as *const i16;
-                    for i in 0..len {
-                        acc = acc.wrapping_add(unsafe { *ptr.add(i) });
-                    }
-                    acc as i64 as u64
-                }
-                10 => {
-                    let mut acc = if args.len() > 1 { args[1] as u16 } else { 0u16 };
-                    let ptr = data_ptr as *const u16;
-                    for i in 0..len {
-                        acc = acc.wrapping_add(unsafe { *ptr.add(i) });
-                    }
-                    acc as u64
-                }
-                6 => {
-                    let mut acc = if args.len() > 1 { args[1] as i32 } else { 0i32 };
-                    let ptr = data_ptr as *const i32;
-                    for i in 0..len {
-                        acc = acc.wrapping_add(unsafe { *ptr.add(i) });
-                    }
-                    acc as i64 as u64
-                }
-                11 => {
-                    let mut acc = if args.len() > 1 { args[1] as u32 } else { 0u32 };
-                    let ptr = data_ptr as *const u32;
-                    for i in 0..len {
-                        acc = acc.wrapping_add(unsafe { *ptr.add(i) });
-                    }
-                    acc as u64
-                }
-                7 | 8 | 12 | 13 => {
-                    let mut acc = if args.len() > 1 { args[1] } else { 0u64 };
-                    let ptr = data_ptr as *const u64;
-                    for i in 0..len {
-                        acc = acc.wrapping_add(unsafe { *ptr.add(i) });
-                    }
-                    acc
-                }
-                _ => {
-                    // Default / F64 (tag 15)
-                    let mut acc = if args.len() > 1 { f64::from_bits(args[1]) } else { 0.0f64 };
-                    let ptr = data_ptr as *const f64;
-                    for i in 0..len {
-                        acc += unsafe { *ptr.add(i) };
-                    }
-                    acc.to_bits()
-                }
-            }
-        }
         ClockMonotonicNs => rt.monotonic_epoch.elapsed().as_nanos() as u64,
         ClockWallNs => SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -5525,7 +6134,10 @@ fn dispatch_intrinsic(
             rt.with_roots(&mut [], |heap, roots| heap.collect_major(roots));
             0
         }
-        GcLiveBytes => rt.heap.stats.current_live_bytes as u64,
+        GcLiveBytes => {
+            rt.heap.flush_allocations();
+            rt.heap.stats.current_live_bytes as u64
+        }
         V4U64Add | V4F64Add | V4F64Mul | V4F64Fma => {
             let mut roots = if op == V4F64Fma {
                 [HeapRef(args[0] as usize), HeapRef(args[1] as usize), HeapRef(args[2] as usize)]
@@ -5537,7 +6149,7 @@ fn dispatch_intrinsic(
             } else {
                 BuiltInDescs::BUF_F64
             };
-            let out = rt.alloc_var_rooted(desc, 4, origin, &mut roots);
+            let out = unsafe { rt.alloc_uninit_var_rooted(desc, 4, origin, &mut roots) };
             unsafe {
                 let a = roots[0].var_data_ptr() as *const u64;
                 let b = roots[1].var_data_ptr() as *const u64;
@@ -5954,6 +6566,573 @@ fn exact_trig_f64(x: f64, q_off: i32) -> f64 {
 
 fn packed_file_too_large() -> io::Error {
     io::Error::new(io::ErrorKind::OutOfMemory, "file exceeds the packed allocation size limit")
+}
+
+#[cfg(test)]
+mod packed_sequence_tests {
+    use super::*;
+
+    fn run(rt: &mut NativeRuntime, op: Intrinsic, args: &[u64], extra: u64) -> u64 {
+        dispatch_intrinsic(rt, op, args, extra, OriginId::DUMMY).unwrap()
+    }
+
+    #[test]
+    fn short_moves_match_snapshot_semantics_at_every_overlap() {
+        let original = std::array::from_fn::<_, 96, _>(|i| (i * 41) as u8);
+        for n in 0..=40 {
+            for offset in 0..=n + 1 {
+                for (src, dst) in [(offset, 0), (0, offset)] {
+                    let mut actual = original;
+                    let mut expected = original;
+                    expected[dst..dst + n].copy_from_slice(&original[src..src + n]);
+                    let ptr = actual.as_mut_ptr();
+                    unsafe { move_bytes(ptr.add(src), ptr.add(dst), n) };
+                    assert_eq!(actual, expected, "{src} -> {dst}, len {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_subslices_preserve_patterns_and_reject_short_destinations_before_writing() {
+        let mut rt = NativeRuntime::new(RuntimeConfig::default());
+        for stride in [1, 2, 4, 8] {
+            let pattern = 0x8877_6655_4433_2211u64;
+            let buf = run(&mut rt, Intrinsic::BufNew, &[5, pattern], stride);
+            let all = run(&mut rt, Intrinsic::BufAsSlice, &[buf], stride);
+            let middle = run(&mut rt, Intrinsic::SliceSub, &[all, 1, 4], stride);
+            let tail = run(&mut rt, Intrinsic::SliceSub, &[all, 2, 5], stride);
+            run(&mut rt, Intrinsic::SliceFill, &[middle, u64::MAX], stride);
+            run(&mut rt, Intrinsic::SliceCopy, &[middle, tail], stride);
+            let err = dispatch_intrinsic(&mut rt, Intrinsic::SliceCopy, &[middle, all], stride, OriginId::DUMMY);
+            assert!(matches!(err, Err(RuntimeError::BoundsOutOfRange { index: 5, len: 3 })));
+            let width = stride as usize;
+            let bytes = unsafe { std::slice::from_raw_parts(HeapRef(buf as usize).var_data_ptr(), 5 * width) };
+            for (chunk, expected) in bytes.chunks_exact(width).zip([pattern, u64::MAX, u64::MAX, pattern, pattern]) {
+                assert_eq!(chunk, &expected.to_le_bytes()[..width]);
+            }
+        }
+    }
+
+    #[test]
+    fn frozen_reference_copy_tracks_old_destination_slots_and_nulls_across_gc() {
+        let mut rt = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { los_threshold: 256, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        let layout = 8 | (1 << 8);
+        let mut roots = [HeapRef(run(&mut rt, Intrinsic::BufNewZeroed, &[4096], layout) as usize)];
+        rt.with_roots(&mut roots, |heap, roots| heap.collect_minor(roots));
+        let text = rt.alloc_string_rooted("young", OriginId::DUMMY);
+        let source = run(&mut rt, Intrinsic::BufNew, &[40, text.0 as u64], layout);
+        unsafe { HeapRef(source as usize).var_data_ptr().cast::<HeapRef>().add(5).write(HeapRef::NULL) };
+        let frozen = run(&mut rt, Intrinsic::BufFreeze, &[source], 8 | (17 << 8));
+        let from = run(&mut rt, Intrinsic::FrozenAsReadSlice, &[frozen], 8);
+        let all = run(&mut rt, Intrinsic::BufAsSlice, &[roots[0].0 as u64], 8);
+        let dst = run(&mut rt, Intrinsic::SliceSub, &[all, 1021, 1063], 8);
+        run(&mut rt, Intrinsic::SliceCopy, &[dst, from], layout);
+        rt.with_roots(&mut roots, |heap, roots| heap.collect_minor(roots));
+        let words = unsafe { std::slice::from_raw_parts(roots[0].var_data_ptr().cast::<u64>(), 4096) };
+        assert_eq!(&words[1021..1061], rt.frozen_bufs[&frozen].local_words());
+        assert_eq!((words[1020], words[1026], words[1061]), (0, 0, 0));
+        assert!(rt.heap.contains_ptr(HeapRef(words[1060] as usize)));
+        assert_eq!(rt.heap.read_string(HeapRef(words[1060] as usize)), "young");
+        let empty = run(&mut rt, Intrinsic::BufNewZeroed, &[40], layout);
+        let tag = rt.shared.type_tags.lock().unwrap().tag(&Type::Buffer(Box::new(Type::String)));
+        assert!(!rt.deep_equal(tag, empty, rt.frozen_bufs[&frozen].owner().0 as u64));
+    }
+
+    #[test]
+    fn bulk_cards_trace_only_young_destinations_after_overlapping_reference_copies() {
+        for (src, dst, copied) in [(0, 996, 2019), (996, 0, 27)] {
+            let mut rt = NativeRuntime::new(RuntimeConfig::default());
+            let layout = 8 | (1 << 8);
+            let mut roots = [HeapRef(run(&mut rt, Intrinsic::BufNewZeroed, &[2053], layout) as usize)];
+            rt.with_roots(&mut roots, |heap, roots| heap.collect_minor(roots));
+            let before = rt.heap.stats.remembered_buffer_slots;
+            let all = run(&mut rt, Intrinsic::BufAsSlice, &[roots[0].0 as u64], 8);
+            let seed = run(&mut rt, Intrinsic::SliceSub, &[all, 1023, 1025], 8);
+            let from = run(&mut rt, Intrinsic::SliceSub, &[all, src, src + 1057], 8);
+            let to = run(&mut rt, Intrinsic::SliceSub, &[all, dst, dst + 1057], 8);
+            let young = rt.alloc_string_rooted("alias", OriginId::DUMMY);
+            let hash = rt.heap.identity_hash(young);
+            run(&mut rt, Intrinsic::SliceFill, &[seed, young.0 as u64], layout);
+            run(&mut rt, Intrinsic::SliceCopy, &[to, from], layout);
+            rt.with_roots(&mut roots, |heap, roots| heap.collect_minor(roots));
+            assert_eq!(rt.heap.stats.write_barrier_hits, 1);
+            assert_eq!(rt.heap.stats.remembered_buffer_slots - before, 3 * 16);
+            let words = unsafe { std::slice::from_raw_parts(roots[0].var_data_ptr().cast::<HeapRef>(), 2053) };
+            assert_eq!((words[1023], words[1024]), (HeapRef::NULL, HeapRef::NULL));
+            assert_eq!(words[copied], words[copied + 1]);
+            assert_ne!(words[copied], young);
+            assert_eq!(rt.heap.identity_hash(words[copied]), hash);
+            let before = rt.heap.stats.remembered_buffer_slots;
+            rt.with_roots(&mut roots, |heap, roots| heap.collect_major(roots));
+            assert_eq!(rt.heap.stats.remembered_buffer_slots - before, 16);
+            let moved = unsafe { roots[0].var_data_ptr().cast::<HeapRef>().add(copied).read() };
+            assert_eq!(rt.heap.read_string(moved), "alias");
+        }
+    }
+
+    #[test]
+    fn bulk_cards_skip_old_and_null_references_without_hiding_a_partial_tail() {
+        let mut rt = NativeRuntime::new(RuntimeConfig::default());
+        let layout = 8 | (1 << 8);
+        let mut roots = [
+            HeapRef(run(&mut rt, Intrinsic::BufNewZeroed, &[1029], layout) as usize),
+            rt.alloc_string_rooted("old", OriginId::DUMMY),
+        ];
+        for _ in 0..3 {
+            rt.with_roots(&mut roots, |heap, roots| heap.collect_minor(roots));
+        }
+        let all = run(&mut rt, Intrinsic::BufAsSlice, &[roots[0].0 as u64], 8);
+        let dst = run(&mut rt, Intrinsic::SliceSub, &[all, 980, 1029], 8);
+        let buf = run(&mut rt, Intrinsic::BufNew, &[49, roots[1].0 as u64], layout);
+        let src = run(&mut rt, Intrinsic::BufAsReadSlice, &[buf], 8);
+        let data = HeapRef(buf as usize).var_data_ptr().cast::<HeapRef>();
+        unsafe { data.add(47).write(HeapRef::NULL) };
+        run(&mut rt, Intrinsic::SliceFill, &[all, roots[1].0 as u64], layout);
+        run(&mut rt, Intrinsic::SliceCopy, &[dst, src], layout);
+        assert_eq!(rt.heap.stats.write_barrier_hits, 0);
+        let young = rt.alloc_string_rooted("tail", OriginId::DUMMY);
+        unsafe { data.add(48).write(young) };
+        run(&mut rt, Intrinsic::SliceCopy, &[dst, src], layout);
+        let before = rt.heap.stats.remembered_buffer_slots;
+        rt.with_roots(&mut roots, |heap, roots| heap.collect_minor(roots));
+        assert_eq!(rt.heap.stats.remembered_buffer_slots - before, 5);
+        assert_eq!(rt.heap.stats.write_barrier_hits, 1);
+        let data = roots[0].var_data_ptr().cast::<HeapRef>();
+        assert_eq!(unsafe { data.add(1026).read() }, roots[1]);
+        assert_eq!(unsafe { data.add(1027).read() }, HeapRef::NULL);
+        assert_eq!(rt.heap.read_string(unsafe { data.add(1028).read() }), "tail");
+    }
+
+    #[test]
+    fn floating_sequences_compare_numbers_even_for_aliases_and_unaligned_views() {
+        let mut rt = NativeRuntime::new(RuntimeConfig::default());
+        for (width, tag, stride, neg_zero, nan) in [
+            (flisp_ir::FloatWidth::F32, 14, 4, u64::from((-0.0f32).to_bits()), u64::from(f32::NAN.to_bits())),
+            (flisp_ir::FloatWidth::F64, 15, 8, (-0.0f64).to_bits(), f64::NAN.to_bits()),
+        ] {
+            let elem = Type::Float(width);
+            let sequence = rt.shared.type_tags.lock().unwrap().tag(&Type::FrozenBuffer(Box::new(elem.clone())));
+            let view = rt.shared.type_tags.lock().unwrap().tag(&Type::ReadSlice(Box::new(elem)));
+            let mut freeze = |value| {
+                let buf = run(&mut rt, Intrinsic::BufNew, &[1, value], stride | (1 << 9));
+                run(&mut rt, Intrinsic::BufFreeze, &[buf], stride | (tag << 8))
+            };
+            let positive = freeze(0);
+            let negative = freeze(neg_zero);
+            let not_number = freeze(nan);
+            assert!(rt.deep_equal(sequence, positive, negative));
+            assert!(!rt.deep_equal(sequence, not_number, not_number));
+            let mut storage = [0u64; 2];
+            let ptr = unsafe { storage.as_mut_ptr().cast::<u8>().add(1) };
+            let unaligned = PackedView { owner: HeapRef::NULL, external: ptr, byte_offset: 0, len: 1 };
+            let raw = rt.alloc_native_slice(unaligned, stride as usize, OriginId::DUMMY);
+            let read = run(&mut rt, Intrinsic::FrozenAsReadSlice, &[negative], stride);
+            assert!(rt.deep_equal(view, raw, read));
+            unsafe { ptr.cast::<u64>().write_unaligned(nan) };
+            assert!(!rt.deep_equal(view, raw, raw));
+        }
+    }
+
+    #[test]
+    fn recursive_any_buffers_compare_beyond_back_edges() {
+        let mut rt = NativeRuntime::new(RuntimeConfig::default());
+        let tag = rt.shared.type_tags.lock().unwrap().tag(&Type::Buffer(Box::new(Type::Any)));
+        let layout = 8 | (1 << 8);
+        let mut cycle = || {
+            let buf = run(&mut rt, Intrinsic::BufNewZeroed, &[2], layout);
+            let sl = run(&mut rt, Intrinsic::BufAsSlice, &[buf], 8);
+            let boxed = rt.box_value(tag, buf, OriginId::DUMMY);
+            run(&mut rt, Intrinsic::SliceFill, &[sl, boxed], layout);
+            (buf, sl)
+        };
+        let (left, _) = cycle();
+        let (right, sl) = cycle();
+        assert!(rt.deep_equal(tag, left, right));
+        let last = run(&mut rt, Intrinsic::SliceSub, &[sl, 1, 2], 8);
+        let boxed = rt.box_value(7, 42, OriginId::DUMMY);
+        run(&mut rt, Intrinsic::SliceFill, &[last, boxed], layout);
+        assert!(!rt.deep_equal(tag, left, right));
+    }
+}
+
+#[cfg(test)]
+mod packed_text_tests {
+    use super::*;
+
+    #[test]
+    fn packed_search_checks_interiors_and_borrowed_lanes_in_match_order() {
+        for key in ["aa", "λ", "\0a", "a\0a", "界", "aaba", "aaaba", "aaaaaa", "abλaba", "aaaaaaba"] {
+            for len in 0..=49 {
+                let mut text = "a".repeat(len);
+                for at in 0..=len {
+                    text.insert_str(at, key);
+                    for end in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                        let input = &text[..end];
+                        assert_eq!(find_short(input.as_bytes(), key.as_bytes()), input.find(key), "{input:?}, {key:?}");
+                    }
+                    text.replace_range(at..at + key.len(), "");
+                }
+            }
+        }
+        for text in ["aaaaba\x60bc\x60aaa", "aa\x60aab\x60ba", "aaaaaaaaaaaaaaa", "xababacaba\0"] {
+            for key in ["aab", "aba", "aaa", "abac", "a\0"] {
+                assert_eq!(find_short(text.as_bytes(), key.as_bytes()), text.find(key));
+            }
+        }
+    }
+
+    #[test]
+    fn search_preserves_the_first_match_across_runs_and_dense_false_hits() {
+        let mut rt = NativeRuntime::new(RuntimeConfig::default());
+        let mut check = |pattern: &str, key: &str| {
+            let prefix = pattern.repeat(128 / pattern.len());
+            let input = format!("λ{prefix}{key}{key}");
+            let key_arg = rt.alloc_string_rooted(key, OriginId::DUMMY).0 as u64;
+            let text_arg = rt.const_strings.len() as u64;
+            rt.const_strings.push(input);
+            for start in 2..=33 {
+                for end in 2 + prefix.len()..=2 + prefix.len() + 2 * key.len() {
+                    let Some(text) = rt.const_strings[text_arg as usize].get(start..end) else { continue; };
+                    let expected = text.find(key);
+                    let args = [text_arg, key_arg, start as u64, end as u64];
+                    let tag = POOL_STRING | STRING_RANGE;
+                    let index = dispatch_intrinsic(&mut rt, Intrinsic::StrIndexOf, &args, tag, OriginId::DUMMY).unwrap();
+                    let found = dispatch_intrinsic(&mut rt, Intrinsic::StrContains, &args, tag, OriginId::DUMMY).unwrap();
+                    assert_eq!(index, expected.map_or(u64::MAX, |i| i as u64), "{key:?} {start}..{end}");
+                    assert_eq!(found, expected.is_some() as u64, "{key:?} {start}..{end}");
+                }
+            }
+        };
+        for width in 2..=16 {
+            let key = "a".repeat(width);
+            check(&format!("{}b", &key[1..]), &key);
+        }
+        check("ab", "abaaabab");
+        check("a", "abaaaaaaaaaaaaaa");
+        check("λλ界", "λλλλ界");
+    }
+
+    #[test]
+    fn ascii_search_keeps_the_first_hit_across_overlapping_words_and_utf8() {
+        for byte in 0..=127u8 {
+            for len in 0..=18 {
+                let mut input = [byte ^ 1; 20];
+                for pos in (0..=len).rev() {
+                    input[pos + 1] = byte;
+                    let text = std::str::from_utf8(&input[1..1 + len]).unwrap();
+                    assert_eq!(find_ascii(text, byte), text.find(char::from(byte)));
+                }
+            }
+        }
+        for text in ["λ\0界\0λ", "界界λ\0λa", "λa界λ界λ界\0", "λλλλλλλλλ"] {
+            for byte in [0, b'a', 127] {
+                assert_eq!(find_ascii(text, byte), text.find(char::from(byte)));
+            }
+        }
+    }
+
+    #[test]
+    fn short_ascii_checks_all_bytes_before_sealing() {
+        let mut runtime = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        for len in 0..=33 {
+            for bad in 0..=len {
+                let mut input = [b'a'; 34];
+                input[bad] = 0xff;
+                let bytes = &input[..len];
+                let source = runtime.alloc_var_rooted(BuiltInDescs::BUF_U8, len, OriginId::DUMMY, &mut []);
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), source.var_data_ptr(), len) };
+                let take = 26 | flisp_codegen::runtime_abi::TAKE_BYTE_BUFFER;
+                let output = runtime.string_from_bytes(&[source.0 as u64], take, OriginId::DUMMY).unwrap();
+                let actual = unsafe { std::slice::from_raw_parts(output.var_data_ptr(), output.read_var_len()) };
+                assert_eq!(actual, String::from_utf8_lossy(bytes).as_bytes(), "len={len}, bad={bad}");
+                assert_eq!(header_desc_id(unsafe { output.read_header() }), BuiltInDescs::STRING);
+            }
+        }
+    }
+
+    #[test]
+    fn display_handles_binary64_extremes_and_bigints_beyond_two_limbs() {
+        let mut rt = NativeRuntime::new(RuntimeConfig::default());
+        for value in [
+            -0.0, 0.0, -1.0, 1.25, -0.000001, 0.00101, -12.000125, 0.1, 999999999.999999,
+            9007199254740991.0, -9007199254740992.0, 9007199254740994.0, 0.1f64.next_up(),
+            -f64::from_bits(1), f64::from_bits(2), f64::MIN_POSITIVE,
+            f64::MAX, f64::MIN, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+        ] {
+            let out = dispatch_intrinsic(&mut rt, Intrinsic::StrFromF64, &[value.to_bits()], 0, OriginId::DUMMY).unwrap();
+            assert_eq!(rt.heap.read_string(HeapRef(out as usize)), value.to_string());
+        }
+        for n in [
+            BigInt::zero(), BigInt::from_u64(u64::MAX), BigInt::from_i128(i128::MIN),
+            BigInt::from_i128(i128::MAX), &BigInt::one() << 127, -(&BigInt::one() << 191),
+        ] {
+            let expected = n.to_string();
+            let id = rt.push_bigint(n);
+            let out = dispatch_intrinsic(&mut rt, Intrinsic::BigToString, &[id], 0, OriginId::DUMMY).unwrap();
+            assert_eq!(rt.heap.read_string(HeapRef(out as usize)), expected);
+        }
+    }
+
+    #[test]
+    fn exact_decimal_scaling_matches_binary64_rounding_at_power_boundaries() {
+        for coefficient in [
+            "0", "-0.0", "1.", ".5", "-.001", "+125.5", "12345678.9", "999999999",
+            "0.12345678901234", "-1234.5678901234", "9007199254740991", "9007199254740992", "9007199254740993",
+        ] {
+            for power in -25..=45 {
+                let text = format!("{coefficient}E{power:+}");
+                let parsed = parse_short_float(&text).or_else(|| text.parse().ok()).unwrap();
+                assert_eq!(parsed.to_bits(), text.parse::<f64>().unwrap().to_bits(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_products_match_binary64_across_normal_and_extreme_scales() {
+        for text in [
+            "1e-30", "-0e999", "-1e-999", "1e309", "5e-324", "-3e-324", "1234567890123456789e-106",
+            "0.1234567890123456789e-10", "0.1234567890123456789e-100",
+            "9007199254740993e-0000", "9999999999999999000000.000000000000000000000000000000e-00000008",
+            "-000000000000000000000000000000012.5e+00000000000003", "000000000000000000000000.0",
+            ".00000000000000000000000000000125e30", "100000000000000000000000000000000000000000000000000000000",
+            "1e23", "3e23", "5e23", "1e-23",
+        ] {
+            assert_eq!(parse_short_float(text).unwrap().to_bits(), text.parse::<f64>().unwrap().to_bits(), "{text}");
+        }
+        for power in -343..=309 {
+            for coefficient in [
+                "1", "-5", "125", "-0.125", "0.00000000000000001", "42.12345678901234567",
+                "9007199254740993", "-9007199254740995", "1234567890123456789", "9999999999999999999",
+                "1.7976931348623157", "2.2250738585072014", "4.9406564584124654",
+            ] {
+                let text = format!("{coefficient}e{power:+}");
+                let parsed = parse_short_float(&text).or_else(|| text.parse().ok()).unwrap();
+                assert_eq!(parsed.to_bits(), text.parse::<f64>().unwrap().to_bits(), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn trimming_retains_unicode_rules_and_exact_parse_diagnostics() {
+        let mut rt = NativeRuntime::new(RuntimeConfig::default());
+        for input in [
+            "7", "\u{b}+7\u{a0}", "\u{3000}-3.5e2\r", "\u{2003}bad\u{b}", "7\u{2003}8", "", " ", "+", "-",
+            ".", "-.", "e23", ".e-1", "1e", "1E+", "1.2.3", "1e1.2", "1e+9x", "1e03", "1e-00003",
+            "-0", "-00000000", "-0.0", "1e-324", "1.5e-324", "1.0", "Infinity", "-Infinity", "NaN",
+            " \t\u{b}12345678.75\u{a0} \r", "\u{2003} +12345678E-4\u{b}\n", "  12345678e+  ",
+            "00000001", "999999999999999", "1000000000000000", "9007199254740993", "9999999.000001",
+            "9999999999999999999", "999999999999999999.9", "900719925474099.3", ".00000000000000001",
+            "-.1234567890123456", "12345678.12345678", "1234.5678e-12", "-0000.00000000e+12",
+            "000000000000000000000", "  +0009223372036854775807 ", "-0009223372036854775808",
+            "+9223372036854775808", "-9223372036854775809", "18446744073709551616", "00000000界00000000",
+            "-000000000000000000000000000000000000009223372036854775808", "000000000000000000000x000000000000000000000001",
+            "000000000000000100000000000000000000", "900719925474099.4", "900719925474099.5", "-1000000000000000001",
+            "1e37", "-1e38", "-0e44", "900719925474099e23", "900719925474100e23",
+            "0000000000000000000.00000000x", "1234567890123456789000.02", "0000000000000000000000000000e--10",
+            "-0000000000000000000.000000000000000001234567890123456789000e+00000000000000009",
+        ] {
+            let source = rt.alloc_string_rooted(input, OriginId::DUMMY).0 as u64;
+            let text = input.trim();
+            for (op, kind, expected) in [
+                (Intrinsic::StrParseI64, "I64", text.parse::<i64>().ok().map(|n| n as u64)),
+                (Intrinsic::StrParseF64, "F64", text.parse::<f64>().ok().map(f64::to_bits)),
+            ] {
+                let actual = dispatch_intrinsic(&mut rt, op, &[source], 0, OriginId::DUMMY);
+                match expected {
+                    Some(value) => assert_eq!(actual.unwrap(), value),
+                    None => assert!(matches!(actual, Err(RuntimeError::InvalidSyntax(s))
+                        if s == format!("cannot parse `{text}` as {kind}"))),
+                }
+            }
+            let out = dispatch_intrinsic(&mut rt, Intrinsic::StrTrim, &[source], 0, OriginId::DUMMY).unwrap();
+            assert_eq!(rt.heap.read_string(HeapRef(out as usize)), text);
+        }
+    }
+
+    #[test]
+    fn byte_slices_check_both_boundaries_and_preserve_printed_data_through_collection() {
+        let mut rt = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            stream_stdout: false,
+            ..RuntimeConfig::default()
+        });
+        let source = rt.alloc_string_rooted("λa\0界", OriginId::DUMMY).0 as u64;
+        for (start, end) in [(1, 1), (1, 3), (0, 6), (4, 2), (0, 8)] {
+            let result = dispatch_intrinsic(&mut rt, Intrinsic::StrSlice, &[source, start, end], 0, OriginId::DUMMY);
+            assert!(matches!(result, Err(RuntimeError::BoundsOutOfRange { index, len: 7 }) if index == end as usize));
+        }
+        let slice = dispatch_intrinsic(&mut rt, Intrinsic::StrSlice, &[source, 2, 7], 0, OriginId::DUMMY).unwrap();
+        dispatch_intrinsic(&mut rt, Intrinsic::Println, &[slice], 17, OriginId::DUMMY).unwrap();
+        rt.with_roots(&mut [], |heap, roots| heap.collect_major(roots));
+        assert_eq!(rt.stdout, ["a\0界\n"]);
+    }
+
+    #[test]
+    fn concat_validates_windows_in_order_and_rebases_each_owner() {
+        let mut rt = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        let left = "! \u{2003}λ\0\t?";
+        let right = "x界\0";
+        rt.const_strings.extend([left.to_owned(), right.to_owned()]);
+        for a_pool in [0, POOL_STRING] {
+            for b_pool in [0, POOL_STRING] {
+                let a = rt.alloc_string_rooted(left, OriginId::DUMMY);
+                rt.temp_roots.push(a);
+                let b = rt.alloc_string_rooted(right, OriginId::DUMMY);
+                let a = rt.temp_roots.pop().unwrap();
+                let a = if a_pool == 0 { a.0 as u64 } else { 0 };
+                let b = if b_pool == 0 { b.0 as u64 } else { 1 };
+                let tags = a_pool | STRING_RANGE | TRIM_STRING | ((b_pool | STRING_RANGE) << 8);
+                for (end, expected_index, expected_len) in [(3, 3, left.len()), (9, 2, right.len())] {
+                    let args = [a, b, 1, end, 1, 2];
+                    let error = dispatch_intrinsic(&mut rt, Intrinsic::StrConcat, &args, tags, OriginId::DUMMY);
+                    assert!(matches!(error, Err(RuntimeError::BoundsOutOfRange { index, len })
+                        if index == expected_index && len == expected_len));
+                }
+                let args = [a, b, 1, 9, 1, 4];
+                let out = dispatch_intrinsic(&mut rt, Intrinsic::StrConcat, &args, tags, OriginId::DUMMY).unwrap();
+                assert_eq!(rt.heap.read_string(HeapRef(out as usize)), "λ\0界");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_concat_handles_high_tag_windows_and_full_width_numbers() {
+        let mut rt = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        rt.const_strings.extend(["! λ ?".to_owned(), ":".to_owned()]);
+        let window = STRING_RANGE | TRIM_STRING;
+        let pooled = POOL_STRING | window;
+        let s = rt.alloc_string_rooted("!界?", OriginId::DUMMY).0 as u64;
+        let args = [0, i64::MIN as u64, s, 1, u64::MAX, s, 1, 0, 1, 5, 1, 4, 1, 5];
+        let tags = u64::from_le_bytes([
+            pooled as u8, 7, STRING_RANGE as u8, POOL_STRING as u8, 12, 0, POOL_STRING as u8, pooled as u8,
+        ]);
+        let out = dispatch_intrinsic(&mut rt, Intrinsic::StrConcat, &args, tags, OriginId::DUMMY).unwrap();
+        assert_eq!(rt.heap.read_string(HeapRef(out as usize)), format!("λ{}界:{}!界?:λ", i64::MIN, u64::MAX));
+        for (args, tags, expected) in [
+            ([0, i64::MIN as u64, 1, 5], pooled | (7 << 8), format!("λ{}", i64::MIN)),
+            ([u64::MAX, 0, 1, 5], 12 | (pooled << 8), format!("{}λ", u64::MAX)),
+        ] {
+            let out = dispatch_intrinsic(&mut rt, Intrinsic::StrConcat, &args, tags, OriginId::DUMMY).unwrap();
+            assert_eq!(rt.heap.read_string(HeapRef(out as usize)), expected);
+        }
+    }
+
+    #[test]
+    fn unaligned_fields_keep_exact_bytes_and_adjacent_parts_through_collection() {
+        let mut rt = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        let text = "!0123456789abcdefghijklmnopqrstuvwxyz";
+        for len in 0..text.len() {
+            let input = rt.alloc_string_rooted(text, OriginId::DUMMY);
+            let source = rt.text_view(input.0 as u64, STRING_RANGE, &mut &[1, 1 + len as u64][..]).unwrap();
+            let field = rt.copy_string_bytes(source, BuiltInDescs::BUF_U8, OriginId::DUMMY);
+            let string = rt.string_from_bytes(&[field.0 as u64], 26, OriginId::DUMMY).unwrap();
+            let parts = [123, string.0 as u64, u64::MAX];
+            let tags = 7 | (12 << 16);
+            let out = dispatch_intrinsic(&mut rt, Intrinsic::StrConcat, &parts, tags, OriginId::DUMMY).unwrap();
+            let output = HeapRef(out as usize);
+            let bytes = unsafe { std::slice::from_raw_parts(output.var_data_ptr(), output.read_var_len()) };
+            assert_eq!(bytes, format!("123{}{}", &text[1..1 + len], u64::MAX).as_bytes());
+        }
+    }
+
+    #[test]
+    fn formatted_scalars_and_checked_windows_share_a_moving_allocation() {
+        let mut rt = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        let tags = u64::from_le_bytes([15, 2, 3, STRING_RANGE as u8, 15, 15, 7, 15]);
+        let source = rt.alloc_string_rooted("-界-", OriginId::DUMMY);
+        let args = [f64::MAX.to_bits(), 1, 'λ' as u64, source.0 as u64, 1, (-0.0f64).to_bits(),
+            i64::MIN as u64, 0.0125f64.to_bits(), 1, 4];
+        let out = dispatch_intrinsic(&mut rt, Intrinsic::StrConcat, &args, tags, OriginId::DUMMY).unwrap();
+        assert_eq!(rt.heap.read_string(HeapRef(out as usize)),
+            format!("{}trueλ界{}-0{}0.0125", f64::MAX, f64::from_bits(1), i64::MIN));
+    }
+
+    #[test]
+    fn decimal_strings_cover_each_width_and_adjacent_signed_operands() {
+        let mut rt = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        for power in 0..=19 {
+            let threshold = 10u64.pow(power);
+            for value in [threshold - 1, threshold, threshold + 1] {
+                let out = dispatch_intrinsic(&mut rt, Intrinsic::StrFromU64, &[value], 0, OriginId::DUMMY).unwrap();
+                assert_eq!(rt.heap.read_string(HeapRef(out as usize)), value.to_string());
+                for n in [value as i64, (value as i64).wrapping_neg()] {
+                    let out = dispatch_intrinsic(&mut rt, Intrinsic::StrFromI64, &[n as u64], 0, OriginId::DUMMY).unwrap();
+                    assert_eq!(rt.heap.read_string(HeapRef(out as usize)), n.to_string());
+                    let parsed = dispatch_intrinsic(&mut rt, Intrinsic::StrParseI64, &[out], 0, OriginId::DUMMY).unwrap();
+                    assert_eq!(parsed as i64, n);
+                }
+            }
+        }
+        let sep = rt.alloc_string_rooted("λ", OriginId::DUMMY).0 as u64;
+        let args = [sep, i64::MIN as u64, u64::MAX, sep, 0, 10_001, sep, -1i64 as u64];
+        let tags = u64::from_le_bytes([0, 7, 12, 0, 12, 7, 0, 7]);
+        let out = dispatch_intrinsic(&mut rt, Intrinsic::StrConcat, &args, tags, OriginId::DUMMY).unwrap();
+        assert_eq!(rt.heap.read_string(HeapRef(out as usize)), format!("λ{}{}λ010001λ-1", i64::MIN, u64::MAX));
+    }
+
+    #[test]
+    fn signed_decimal_rejects_nondigits_in_each_block_and_tail() {
+        for pad in [15, 16, 17, 63, 64, 65, 127, 128, 129, 257] {
+            let text = format!("-{}9223372036854775808", "0".repeat(pad));
+            assert_eq!(parse_signed_decimal(&text), Some(i64::MIN));
+            for i in 1..=pad {
+                let mut invalid = text.clone();
+                invalid.replace_range(i..=i, "1");
+                assert_eq!(parse_signed_decimal(&invalid), None, "{invalid}");
+            }
+        }
+        for len in 1..=19 {
+            for i in 0..len {
+                for byte in [0, b'/', b':', b'+', b'-', 127] {
+                    let mut input = *b"+1234567890123456789";
+                    input[i + 1] = byte;
+                    let text = std::str::from_utf8(&input[..=len]).unwrap();
+                    assert_eq!(parse_signed_decimal(text), None, "{text:?}");
+                    assert_eq!(parse_short_float(text), None, "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_pairs_preserve_full_width_in_both_orders() {
+        let mut runtime = NativeRuntime::new(RuntimeConfig {
+            heap: HeapConfig { stress_gc: true, poison_freed: true, ..HeapConfig::default() },
+            ..RuntimeConfig::default()
+        });
+        for (tag, value, digits) in [(7, i64::MIN as u64, "-9223372036854775808"), (12, u64::MAX, "18446744073709551615")] {
+            for text in ["", "λ\0界"] {
+                let s = runtime.alloc_string_rooted(text, OriginId::DUMMY).0 as u64;
+                let prefix = dispatch_intrinsic(&mut runtime, Intrinsic::StrConcat, &[value, s], tag, OriginId::DUMMY).unwrap();
+                assert_eq!(runtime.heap.read_string(HeapRef(prefix as usize)), format!("{digits}{text}"));
+                let s = runtime.alloc_string_rooted(text, OriginId::DUMMY).0 as u64;
+                let suffix = dispatch_intrinsic(&mut runtime, Intrinsic::StrConcat, &[s, value], tag << 8, OriginId::DUMMY).unwrap();
+                assert_eq!(runtime.heap.read_string(HeapRef(suffix as usize)), format!("{text}{digits}"));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

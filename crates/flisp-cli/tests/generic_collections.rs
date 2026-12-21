@@ -94,6 +94,23 @@ fn hash_map_keeps_wrapped_clusters_searchable_after_delete_and_resize() {
 }
 
 #[test]
+fn vector_sum_wraps_and_ignores_unused_capacity() {
+    run_bool_under_stress(r#"
+        (module collections
+          (import std::vec)
+          (defn main () Bool
+            (let ((v (the (Vec I64) (vec-with-capacity 128))))
+              (and (= (vec-i64-sum v) 0)
+                   (begin
+                     (vec-push! v 9223372036854775807i64)
+                     (vec-push! v 2)
+                     (vec-push! v 123)
+                     (vec-pop! v)
+                     (= (vec-i64-sum v) -9223372036854775807i64))))))
+    "#);
+}
+
+#[test]
 fn packed_vector_grows_updates_and_reuses_slots() {
     run_bool_under_stress(
         r#"
@@ -121,6 +138,176 @@ fn packed_vector_grows_updates_and_reuses_slots() {
 }
 
 #[test]
+fn packed_shifts_and_self_append_preserve_the_initialized_prefix_on_overflow() {
+    run_bool_under_stress(
+        r#"
+        (module collections
+          (import std::vec)
+          (defn main () Bool
+            (let ((v (the (Vec U8) (vec-with-capacity 64))))
+              (loop ((i 0usize))
+                (if (< i 31)
+                    (begin (vec-push! v (as-u8 i)) (recur (+ i 1)))
+                    ()))
+              (vec-append! v v)
+              (vec-insert! v 2 255u8)
+              (if (= (vec-remove! v 20) 19u8) () (raise "wrong removed value"))
+              (let ((overflow (try (begin (vec-reserve! v 18446744073709551615usize) false)
+                                   (catch (e String) (string=? e "OverflowError: vector capacity overflow")))))
+                (if (and overflow (= (vec-len v) 62))
+                    (loop ((i 0usize))
+                      (if (= i 62)
+                          true
+                          (let ((expected (cond ((= i 2) 255u8)
+                                                ((and (> i 2) (< i 20)) (as-u8 (- i 1)))
+                                                (else (as-u8 (% i 31))))))
+                            (if (= (vec-get v i) expected) (recur (+ i 1)) false))))
+                    false)))))
+        "#,
+    );
+}
+
+#[test]
+fn insertion_preserves_reference_identity_across_growth_and_self_append() {
+    run_bool_under_stress(
+        r#"
+        (module collections
+          (import std::vec)
+          (record Item (id I64))
+          (defn main () Bool
+            (let ((v (the (Vec Item) (vec-with-capacity 0))))
+              (loop ((i 0))
+                (if (< i 8)
+                    (begin (vec-insert! v (vec-len v) (make-Item i)) (recur (+ i 1)))
+                    ()))
+              (vec-insert! v 3 (vec-get v 7))
+              (vec-insert! v 0 (vec-get v 3))
+              (vec-append! v v)
+              (gc-collect!)
+              (if (and (= (vec-len v) 20) (identical? (vec-get v 0) (vec-get v 4)))
+                  (loop ((i 0usize))
+                    (if (= i 10)
+                        true
+                        (let ((expected (cond ((or (= i 0) (= i 4)) 7)
+                                              ((< i 4) (- (as-i64 i) 1))
+                                              (else (- (as-i64 i) 2)))))
+                          (if (and (= (Item-id (vec-get v i)) expected)
+                                   (identical? (vec-get v i) (vec-get v (+ i 10))))
+                              (recur (+ i 1))
+                              false))))
+                  false))))
+        "#,
+    );
+}
+
+#[test]
+fn galloping_merges_move_overlapping_reference_runs_in_both_directions() {
+    run_bool_under_stress(
+        r#"
+        (module collections
+          (import std::vec)
+          (record Entry (key I64) (index USize))
+          (defn check ((left USize) (right USize)) Bool
+            (let* ((mid (* 3usize left))
+                   (n (+ mid (* 3usize right)))
+                   (v (the (Vec Entry) (vec-with-capacity n))))
+              (loop ((i 0usize))
+                (if (< i n)
+                    (let ((key (if (< i mid)
+                                   (+ 1 (* 2 (as-i64 (/ i left))))
+                                   (* 2 (as-i64 (/ (- i mid) right))))))
+                      (vec-push! v (make-Entry key i))
+                      (recur (+ i 1)))
+                    ()))
+              (vec-sort-by! v (fn ((a Entry) (b Entry)) I64 (- (Entry-key a) (Entry-key b))))
+              (gc-collect!)
+              (loop ((i 0usize))
+                (if (= i n)
+                    true
+                    (let* ((group (/ i (+ left right)))
+                           (offset (% i (+ left right)))
+                           (original (if (< offset right)
+                                         (+ mid (+ (* group right) offset))
+                                         (+ (* group left) (- offset right)))))
+                      (if (= (Entry-index (vec-get v i)) original) (recur (+ i 1)) false))))))
+          (defn main () Bool (and (check 12 20) (check 20 12))))
+        "#,
+    );
+}
+
+#[test]
+fn descending_run_reversal_stops_before_equal_neighbors() {
+    run_bool_under_stress(
+        r#"
+        (module collections
+          (import std::vec)
+          (record Item (key I64))
+          (defn main () Bool
+            (let ((v (the (Vec Item) (vec-new))) (duplicate (make-Item 1)))
+              (loop ((i 64))
+                (if (> i 0)
+                    (begin (vec-push! v (make-Item i)) (recur (- i 1)))
+                    ()))
+              (let ((first (vec-get v 63)))
+                (vec-push! v duplicate)
+                (vec-sort-by! v (fn ((a Item) (b Item)) I64 (- (Item-key a) (Item-key b))))
+                (and (identical? (vec-get v 0) first)
+                     (and (identical? (vec-get v 1) duplicate)
+                          (= (Item-key (vec-get v 64)) 64)))))))
+        "#,
+    );
+}
+
+#[test]
+fn deque_growth_preserves_both_segments_and_clear_releases_wrapped_roots() {
+    run_bool_under_stress(r#"
+        (module collections
+          (import std::collections)
+          (defn load! ((d (Deque (Buffer U8)))) Unit
+            (loop ((i 0usize))
+              (if (< i 36usize)
+                  (begin (deque-push-back! d (make-buffer 8192 (as-u8 i))) (recur (+ i 1usize)))
+                  ()))
+            (loop ((i 0usize))
+              (if (< i 35usize)
+                  (if (= (buffer-ref (deque-pop-front! d) 8191) (as-u8 i))
+                      (recur (+ i 1usize)) (raise "front")) ()))
+            (loop ((i 36usize))
+              (if (< i 99usize)
+                  (begin (deque-push-back! d (make-buffer 8192 (as-u8 i))) (recur (+ i 1usize)))
+                  ())))
+          (defn main () Bool
+            (let ((d (the (Deque (Buffer U8)) (deque-new))) (q (the (Deque U16) (deque-new))))
+              (load! d)
+              (gc-collect!)
+              (let ((before (gc-live-bytes)))
+                (deque-clear! d)
+                (gc-collect!)
+                (if (< before (+ (gc-live-bytes) 524288u64)) (raise "retained elements") ())
+                (deque-clear! d)
+                (deque-push-front! d (make-buffer 1 45u8))
+                (loop ((i 0usize))
+                  (if (< i 135usize)
+                      (begin
+                        (if (< i 3usize) (deque-push-front! q (as-u16 (- 2usize i))) (deque-push-back! q (as-u16 i)))
+                        (recur (+ i 1usize))) ()))
+                (let ((front (the (Deque String) (deque-new))))
+                  (loop ((i 0))
+                    (if (< i 66)
+                        (begin (deque-push-front! front (i64->string i)) (recur (+ i 1))) ()))
+                  (gc-collect!)
+                  (loop ((i 0))
+                    (if (< i 66)
+                        (if (string=? (deque-pop-back! front) (i64->string i)) (recur (+ i 1)) (raise "back")) ())))
+                (and (= (buffer-ref (deque-pop-back! d) 0) 45u8) (deque-empty? d)
+                     (loop ((i 135usize))
+                       (if (= i 0usize) (deque-empty? q)
+                           (let ((j (- i 1usize)))
+                             (if (= (deque-pop-back! q) (as-u16 j)) (recur j) false)))))))))
+    "#);
+}
+
+#[test]
 fn popped_cleared_and_deleted_references_are_collectible() {
     run_bool_under_stress(
         r#"
@@ -138,7 +325,9 @@ fn popped_cleared_and_deleted_references_are_collectible() {
           ; helpers keep temporary roots off the stack at the collection points.
           (defn fill! ((v (Vec (Buffer U8))) (m (HashMap Key (Buffer U8)))) Unit
             (vec-push! v (make-buffer 32768 34u8))
+            (vec-push! v (make-buffer 32768 45u8))
             (vec-push! v (make-buffer 32768 56u8))
+            (if (= (buffer-ref (vec-remove! v 1) 32767) 45u8) () (raise "wrong removed buffer"))
             (hash-map-set! m (make-Key 42 (make-buffer 32768 1u8)) (make-buffer 32768 2u8)))
           (defn pop-ok? ((v (Vec (Buffer U8)))) Bool
             (= (buffer-ref (vec-pop! v) 32767) 56u8))

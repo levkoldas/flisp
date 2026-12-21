@@ -50,6 +50,8 @@ pub struct GcStats {
     pub current_live_bytes: usize,
     pub peak_live_bytes: usize,
     pub write_barrier_hits: u64,
+    pub remembered_buffer_slots: u64,
+    pub pretenured_bytes: u64,
     pub minor_pauses_ns: Vec<u64>,
     pub major_pauses_ns: Vec<u64>,
     minor_pause_cursor: usize,
@@ -61,6 +63,22 @@ pub struct GcStats {
 }
 
 impl GcStats {
+    pub fn start_window(&mut self) {
+        self.minor_pauses_ns.clear();
+        self.major_pauses_ns.clear();
+        self.by_type.fill((0, 0));
+        self.by_origin_and_type.clear();
+        *self = Self {
+            current_live_bytes: self.current_live_bytes,
+            peak_live_bytes: self.current_live_bytes,
+            minor_pauses_ns: std::mem::take(&mut self.minor_pauses_ns),
+            major_pauses_ns: std::mem::take(&mut self.major_pauses_ns),
+            by_type: std::mem::take(&mut self.by_type),
+            by_origin_and_type: std::mem::take(&mut self.by_origin_and_type),
+            ..Self::default()
+        };
+    }
+
     #[inline]
     pub fn record_minor_pause(&mut self, ns: u64) {
         if self.minor_pauses_ns.len() < MAX_PAUSE_SAMPLES {
@@ -83,24 +101,32 @@ impl GcStats {
 
     #[inline]
     pub fn record_alloc(&mut self, desc_id: DescId, bytes: usize, origin: OriginId) {
-        self.total_allocs += 1;
-        self.total_alloc_bytes += bytes as u64;
-        self.current_live_bytes += bytes;
-        if self.current_live_bytes > self.peak_live_bytes {
-            self.peak_live_bytes = self.current_live_bytes;
-        }
-        let idx = desc_id.0 as usize;
-        if idx >= self.by_type.len() {
-            self.by_type.resize(idx + 1, (0, 0));
-        }
-        let e = &mut self.by_type[idx];
-        e.0 += 1;
-        e.1 += bytes as u64;
+        self.record_batch(desc_id, 1, bytes);
         if origin != OriginId::DUMMY {
             let o = self.by_origin_and_type.entry((origin, desc_id)).or_default();
             o.0 += 1;
             o.1 += bytes as u64;
         }
+    }
+
+    #[inline]
+    pub(crate) fn set_occupancy(&mut self, bytes: usize) {
+        self.current_live_bytes = bytes;
+        self.peak_live_bytes = self.peak_live_bytes.max(bytes);
+    }
+
+    #[inline]
+    pub(crate) fn record_batch(&mut self, desc_id: DescId, count: u64, bytes: usize) {
+        self.total_allocs += count;
+        self.total_alloc_bytes += bytes as u64;
+        self.set_occupancy(self.current_live_bytes + bytes);
+        let idx = desc_id.0 as usize;
+        if idx >= self.by_type.len() {
+            self.by_type.resize(idx + 1, (0, 0));
+        }
+        let e = &mut self.by_type[idx];
+        e.0 += count;
+        e.1 += bytes as u64;
     }
 
     pub fn type_stats(&self, desc_id: DescId) -> (u64, u64) {
@@ -113,5 +139,33 @@ impl GcStats {
 
     pub fn major_pause_summary(&self) -> PauseSummary {
         PauseSummary::from_samples(&self.major_pauses_ns)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_window_preserves_occupancy_and_restarts_eviction_at_oldest_sample() {
+        let mut stats = GcStats::default();
+        stats.record_alloc(DescId(1), 64, OriginId(1));
+        stats.set_occupancy(24);
+        for _ in 0..MAX_PAUSE_SAMPLES + 3 {
+            stats.record_minor_pause(99);
+            stats.record_major_pause(100);
+        }
+        stats.start_window();
+        stats.record_alloc(DescId(1), 16, OriginId::DUMMY);
+        assert_eq!((stats.current_live_bytes, stats.peak_live_bytes), (40, 40));
+        assert_eq!(stats.type_stats(DescId(1)), (1, 16));
+        assert!(stats.by_origin_and_type.is_empty());
+        for n in 0..=MAX_PAUSE_SAMPLES as u64 {
+            stats.record_minor_pause(n);
+            stats.record_major_pause(2 * n);
+        }
+        let expected = (1..=MAX_PAUSE_SAMPLES as u64).sum::<u64>();
+        assert_eq!(stats.minor_pause_summary().total_ns, expected);
+        assert_eq!(stats.major_pause_summary().total_ns, 2 * expected);
     }
 }

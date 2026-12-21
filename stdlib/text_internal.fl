@@ -1,5 +1,5 @@
 (module std::text_internal
-  (export text-add text-product copy-string-range! copy-string-bytes! join-three join-strings)
+  (export text-add text-product hex-val hex-byte hex-nib copy-string-range! copy-string-bytes! join-three join-strings)
 
   (defn text-add ((a USize) (b USize)) USize
     (if (> b (- 9223372036854775807usize a))
@@ -11,14 +11,32 @@
         (raise "OverflowError: string length overflow")
         (* n width)))
 
+  (defn hex-digit ((b U8) (shift U32)) U16
+    (let* ((code (as-u16 b))
+           (digit (- code 48u16))
+           (alpha (- (bit-or code 32u16) 97u16))
+           (letter (if (< alpha 6u16) (shl (+ alpha 10u16) shift) 256u16)))
+      (if (< digit 10u16) (shl digit shift) letter)))
+
+  (defn hex-val ((b U8)) USize
+    (as-usize (hex-digit b 0u32)))
+
+  (defn hex-byte ((s String) (i USize)) U16
+    (bit-or (hex-digit (string-byte-at s i) 4u32)
+            (hex-digit (string-byte-at s (+ i 1usize)) 0u32)))
+
+  (defn hex-nib ((v USize)) U8
+    (as-u8 (+ v (if (< v 10usize) 48usize 87usize))))
+
   (defn copy-string-range! ((dst (Buffer U8)) (offset USize) (src String)
                             (start USize) (end USize)) USize
-    (loop ((i start) (pos offset))
-      (if (< i end)
-          (begin
-            (buffer-set! dst pos (string-byte-at src i))
-            (recur (+ i 1usize) (+ pos 1usize)))
-          pos)))
+    (let ((count (if (< start end) (- end start) 0usize)))
+      (loop ((i 0usize))
+        (if (< i count)
+            (begin
+              (buffer-set! dst (+ offset i) (string-byte-at src (+ start i)))
+              (recur (+ i 1usize)))
+            (+ offset count)))))
 
   (defn copy-string-bytes! ((dst (Buffer U8)) (offset USize) (src String)) USize
     (copy-string-range! dst offset src 0usize (string-byte-len src)))
@@ -30,12 +48,9 @@
         ((= nb 0usize) (string-concat a c))
         ((= nc 0usize) (string-concat a b))
         (else
-         (let* ((size (text-add (text-add na nb) nc))
-                (out (the (Buffer U8) (make-zeroed-buffer size)))
-                (first (copy-string-range! out 0usize a 0usize na))
-                (second (copy-string-range! out first b 0usize nb)))
-           (copy-string-range! out second c 0usize nc)
-           (bytes->string out))))))
+         (begin
+           (text-add (text-add na nb) nc)
+           (string-concat (string-concat a b) c))))))
 
   (defn join-strings ((items (Buffer String)) (n USize) (sep String)
                       (prefix String) (suffix String)) String

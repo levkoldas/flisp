@@ -275,13 +275,16 @@ impl Encoder {
 pub(super) struct Decoder<'a> {
     bytes: &'a [u8],
     symbols: usize,
+    declarations: usize,
+    type_functions: usize,
+    type_depth: usize,
     depth: u32,
 }
 
 type Decoded<T> = Result<T, String>;
 
 impl<'a> Decoder<'a> {
-    pub fn new(bytes: &'a [u8]) -> Self { Self { bytes, symbols: 0, depth: 0 } }
+    pub fn new(bytes: &'a [u8]) -> Self { Self { bytes, symbols: 0, declarations: 0, type_functions: 0, type_depth: 0, depth: 0 } }
     pub fn set_symbol_count(&mut self, symbols: usize) { self.symbols = symbols; }
     pub fn finish(self) -> Decoded<()> {
         if self.bytes.is_empty() { Ok(()) } else { Err("trailing native image data".into()) }
@@ -345,8 +348,31 @@ impl<'a> Decoder<'a> {
         }
         Ok(BigInt::from_sign_and_limbs(negative, limbs))
     }
+    fn arity(&mut self, params: usize) -> Decoded<FnArity> {
+        let optional = self.index()?;
+        let keys = self.list(4, Self::symbol)?;
+        if optional.checked_add(keys.len()).is_none_or(|n| n > params) {
+            return Err("invalid callable arity in native image".into());
+        }
+        Ok(FnArity { optional, keys, nullable_payloads: Vec::new() })
+    }
+    pub fn type_arguments(&mut self) -> Decoded<Vec<Type>> {
+        let count = self.length(1)?;
+        if count >= flisp_opt::monomorph::MAX_EXPANSION_WORK {
+            return Err("native image type exceeds the expansion work limit".into());
+        }
+        (0..count).map(|_| self.ty()).collect()
+    }
     fn boxed_ty(&mut self) -> Decoded<Box<Type>> { Ok(Box::new(self.ty()?)) }
-    pub fn ty(&mut self) -> Decoded<Type> { self.descend(Self::read_ty) }
+    pub fn ty(&mut self) -> Decoded<Type> {
+        if self.type_depth >= flisp_opt::monomorph::MAX_SPECIALIZATION_DEPTH {
+            return Err("native image type nests too deeply".into());
+        }
+        self.type_depth += 1;
+        let result = self.read_ty();
+        self.type_depth -= 1;
+        result
+    }
     fn read_ty(&mut self) -> Decoded<Type> {
         use Type::*;
         Ok(match self.byte()? {
@@ -360,21 +386,17 @@ impl<'a> Decoder<'a> {
             21 => Continuation(self.boxed_ty()?), 22 => Channel(self.boxed_ty()?), 23 => Task(self.boxed_ty()?), 24 => TaskScope,
             25 => Handle(self.variant(&HANDLES)?),
             26 => {
-                let params = self.list(1, Self::ty)?;
-                let optional = self.index()?;
-                let keys = self.list(4, Self::symbol)?;
-                if optional.checked_add(keys.len()).is_none_or(|n| n > params.len()) {
-                    return Err("invalid callable arity in native image".into());
-                }
+                let params = self.type_arguments()?;
+                let arity = self.arity(params.len())?;
                 let rest = self.option(Self::boxed_ty)?;
                 let ret = self.boxed_ty()?;
                 let bits = self.word()?;
                 if bits > u32::from(EffectSet::TOP.bits()) { return Err("invalid native image effect set".into()) }
                 let concrete = EffectSet(bits as u16);
                 let vars = self.list(4, |input| Ok(EffectVarId(input.word()?)))?;
-                Fn { params, arity: FnArity { optional, keys, nullable_payloads: Vec::new() }, rest, ret, effects: EffectRow { concrete, vars } }
+                Fn { params, arity, rest, ret, effects: EffectRow { concrete, vars } }
             }
-            27 => Named { def: TypeId(self.word()?), args: self.list(1, Self::ty)? },
+            27 => Named { def: TypeId(self.word()?), args: self.type_arguments()? },
             28 => Var(TypeVarId(self.word()?)), 29 => GenericParam(self.word()?),
             _ => return Err("unknown native image type tag".into()),
         })
@@ -468,8 +490,16 @@ impl<'a> Decoder<'a> {
     fn type_expr(&mut self) -> Decoded<TypeExpr> {
         self.descend(|this| match this.byte()? {
             0 => Ok(TypeExpr::Named(this.symbol()?, this.read_span()?)),
-            1 => Ok(TypeExpr::Nominal(TypeId(this.word()?), this.read_span()?)),
-            2 => Ok(TypeExpr::TypeFn(this.index()?, this.read_span()?)),
+            1 => {
+                let id = TypeId(this.word()?);
+                if id.0 as usize >= this.declarations { return Err("invalid native type declaration reference".into()); }
+                Ok(TypeExpr::Nominal(id, this.read_span()?))
+            }
+            2 => {
+                let id = this.index()?;
+                if id >= this.type_functions { return Err("invalid native type function reference".into()); }
+                Ok(TypeExpr::TypeFn(id, this.read_span()?))
+            }
             3 => Ok(TypeExpr::Qualified {
                 module: this.symbol()?,
                 name: this.symbol()?,
@@ -494,18 +524,22 @@ impl<'a> Decoder<'a> {
             }),
             8 => {
                 let params = this.list(1, Self::type_expr)?;
-                let optional = this.index()?;
-                let keys = this.list(4, Self::symbol)?;
+                let arity = this.arity(params.len())?;
                 let rest = this.option(Self::type_expr)?.map(Box::new);
                 let ret = Box::new(this.type_expr()?);
                 let effects = this.option(Self::effect_row_expr)?;
                 let span = this.read_span()?;
-                Ok(TypeExpr::Fn { params, arity: FnArity { optional, keys, nullable_payloads: Vec::new() }, rest, ret, effects, span })
+                Ok(TypeExpr::Fn { params, arity, rest, ret, effects, span })
             }
             _ => Err("unknown native image type expr tag".into()),
         })
     }
-    pub fn type_function_def(&mut self) -> Decoded<TypeFunctionDef> {
+    pub fn type_functions(&mut self, declarations: usize) -> Decoded<Vec<TypeFunctionDef>> {
+        self.declarations = declarations;
+        self.type_functions = self.length(37)?;
+        (0..self.type_functions).map(|_| self.type_function_def()).collect()
+    }
+    fn type_function_def(&mut self) -> Decoded<TypeFunctionDef> {
         let name = self.symbol()?;
         let params = self.list(5, |i| Ok(TypeFunctionParam {
             name: i.symbol()?,
@@ -524,8 +558,7 @@ impl<'a> Decoder<'a> {
             let name = i.symbol()?;
             let binding_id = BindingId(i.word()?);
             let params = i.list(1, Self::type_expr)?;
-            let optional = i.index()?;
-            let keys = i.list(4, Self::symbol)?;
+            let arity = i.arity(params.len())?;
             let rest = i.option(Self::type_expr)?;
             let ret = i.type_expr()?;
             let effects = i.option(Self::effect_row_expr)?;
@@ -534,7 +567,7 @@ impl<'a> Decoder<'a> {
                 name,
                 binding_id,
                 params,
-                arity: FnArity { optional, keys, nullable_payloads: Vec::new() },
+                arity,
                 rest,
                 ret,
                 effects,

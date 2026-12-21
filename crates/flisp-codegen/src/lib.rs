@@ -1,6 +1,7 @@
 pub mod aarch64;
 mod aarch64_bigint;
 pub mod aarch64_rt;
+mod byte_tables;
 mod debug_locations;
 pub mod dwarf;
 pub mod elf;

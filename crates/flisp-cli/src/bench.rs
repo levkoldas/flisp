@@ -19,19 +19,22 @@ use std::process::{Child, Stdio};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
+mod applications;
 mod wasm;
 
 /// An optimized C shared library lets both backends use the exact same inputs,
 /// caller, timer, and preallocated storage. Calls across it cannot be hoisted
 /// out of the timed loops by optimizing the Rust harness or C kernels.
 pub fn run_benchmarks(args: &[String]) -> Result<(), String> {
-    const USAGE: &str = "usage: flisp bench [--target wasm32|host] [--smoke]";
+    const USAGE: &str = "usage: flisp bench [--target wasm32|host] [--applications] [--smoke]";
     let mut flags = args.iter();
     let mut smoke = false;
+    let mut applications = false;
     let mut target = None;
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--smoke" if !smoke => smoke = true,
+            "--applications" if !applications => applications = true,
             "--target" if target.is_none() => {
                 let value = flags.next().ok_or(USAGE)?;
                 target = Some(TargetTriple::parse(value).ok_or_else(|| format!("unknown benchmark target `{value}`"))?);
@@ -41,7 +44,7 @@ pub fn run_benchmarks(args: &[String]) -> Result<(), String> {
     }
     let host = TargetTriple::host();
     let target = target.unwrap_or(host);
-    if target == TargetTriple::Wasm32 {
+    if target == TargetTriple::Wasm32 && !applications {
         return wasm::run(smoke);
     }
     if target != host {
@@ -53,10 +56,12 @@ pub fn run_benchmarks(args: &[String]) -> Result<(), String> {
     )) {
         return Err("bench requires an x86-64 Linux/Windows or AArch64 Linux host".into());
     }
-    // Native kernels run in the same process as their C comparison.
+    if applications {
+        return applications::run(target, smoke);
+    }
     let choose = |small, full| if smoke { small } else { full };
     let iterations = choose(256, 5);
-    let pairs = choose(3, 9);
+    let pairs = choose(4, 24);
     let n = choose(257, 1_000_003);
     let compiler = std::env::var_os("CC").unwrap_or_else(|| "gcc".into());
     println!(
@@ -361,35 +366,68 @@ fn measure_transform(storage: &mut [u64], work: Work, src: usize, dst: usize, sc
     Sample { elapsed, checksum }
 }
 
-/// Interleave paired measurements to reduce environmental drift, alternating
-/// which backend runs first. See Google Benchmark's interleaving rationale.
+fn median(values: &mut [f64]) -> f64 {
+    values.sort_unstable_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    (values[(values.len() - 1) / 2] + values[mid]) * 0.5
+}
+
+fn median_interval(sorted: &[f64]) -> Option<(f64, f64)> {
+    let n = sorted.len();
+    let mut p = 0.5_f64.powi(n as i32);
+    let mut tail = 0.0;
+    let mut k = 0;
+    while k < n / 2 && tail + p <= 0.025 {
+        tail += p;
+        p *= (n - k) as f64 / (k + 1) as f64;
+        k += 1;
+    }
+    (k > 0).then(|| (sorted[k - 1], sorted[n - k]))
+}
+
+fn first_in_pair(i: usize) -> usize {
+    let block = (i / 2) as u32;
+    let coin = (block ^ 0x9e37_79b9).wrapping_mul(0x85eb_ca6b) >> 31;
+    (i & 1) ^ coin as usize
+}
+
 fn compare_paired(
     name: &str, work: Work, storage_label: &str, mut measure: impl FnMut(usize) -> Result<Sample, String>,
 ) -> Result<(), String> {
     let mut elapsed = [Vec::with_capacity(work.pairs), Vec::with_capacity(work.pairs)];
     let mut ratios = Vec::with_capacity(work.pairs);
     let mut checksum = None;
-    for pair in 0..work.pairs {
-        let first = pair % 2;
+    for pair in 0..work.pairs + 2 {
+        let first = first_in_pair(pair);
         for i in [first, 1 - first] {
             let sample = measure(i)?;
             if sample.checksum != *checksum.get_or_insert(sample.checksum) {
                 return Err(format!("{name}, {}: checksum {:#018x} differs from {:#018x}", BACKENDS[i], sample.checksum, checksum.unwrap()));
             }
-            elapsed[i].push(sample.elapsed);
+            if sample.elapsed.is_zero() {
+                return Err(format!("{name}: {} elapsed time below timer resolution", BACKENDS[i]));
+            }
+            if let Some(index) = pair.checked_sub(2) {
+                elapsed[i].push(sample.elapsed.as_secs_f64());
+                if i != first {
+                    ratios.push(elapsed[1][index] / elapsed[0][index]);
+                }
+            }
         }
-        ratios.push(rate(elapsed[1][pair].as_secs_f64(), elapsed[0][pair].as_secs_f64()));
     }
     let Work { n, iterations, pairs, storage_bytes } = work;
     println!("\n{name} ({pairs} paired samples, {n} items × {iterations} each, {storage_label}={storage_bytes} bytes):");
     let items = (n * iterations) as f64;
     for (backend, times) in BACKENDS.into_iter().zip(&mut elapsed) {
-        times.sort_unstable();
-        let seconds = times[pairs / 2].as_secs_f64();
-        println!("  {backend:<5} {:>8.3} ms  {:>8.2} M items/s (median)", seconds * 1e3, rate(items, seconds * 1e6));
+        let seconds = median(times);
+        println!("  {backend:<5} {:>8.3} ms  {:>8.2} M items/s (median)", seconds * 1e3, items / (seconds * 1e6));
     }
-    ratios.sort_unstable_by(f64::total_cmp);
-    println!("  Flisp/C: {:.2}x median ({:.2}–{:.2}x range)  checksum={:#018x}", ratios[pairs / 2], ratios[0], ratios[pairs - 1], checksum.unwrap());
+    let speedup = median(&mut ratios);
+    print!("  Flisp/C: {speedup:.3}x median throughput");
+    if let Some((lo, hi)) = median_interval(&ratios) {
+        print!(" (95% median interval {lo:.3}–{hi:.3}x)");
+    }
+    println!("  checksum={:#018x}", checksum.unwrap());
     Ok(())
 }
 
@@ -427,7 +465,7 @@ fn bench_packed_scan(
     for n in sizes {
         let expected = write_scan_input(&input, &block, n)
             .map_err(|e| format!("writing {}: {e}", input.display()))?;
-        let mut peaks = [Vec::with_capacity(pairs), Vec::with_capacity(pairs)];
+        let mut peaks = [Vec::with_capacity(pairs + 2), Vec::with_capacity(pairs + 2)];
         compare_paired("file scan (bytes)", Work { n, iterations: 1, pairs, storage_bytes: n }, "input file", |i| {
             let (sample, peak) =
                 measure_scan(&executables[i], dir).map_err(|e| format!("{} file scan: {e}", BACKENDS[i]))?;
@@ -438,9 +476,11 @@ fn bench_packed_scan(
             Ok(sample)
         })?;
         for (backend, values) in BACKENDS.into_iter().zip(&mut peaks) {
+            let values = &mut values[2..];
             values.sort_unstable();
-            println!("  {backend} {}: {} bytes median ({}–{} range)",
-                process_memory::LABEL, values[pairs / 2], values[0], values[pairs - 1]);
+            let peak = u64::midpoint(values[(pairs - 1) / 2], values[pairs / 2]);
+            println!("  {backend} {}: {peak} bytes median ({}–{} range)",
+                process_memory::LABEL, values[0], values[pairs - 1]);
         }
     }
     Ok(())
@@ -728,6 +768,7 @@ fn bench_gc(target: TargetTriple, count: usize, chains: usize, nursery_bytes: us
         &artifact.ssa,
         artifact.syms,
         artifact.typed.type_defs,
+        artifact.eval_instances,
         artifact.eval_type_functions,
         artifact.eval_protocol_defs,
         artifact.eval_protocol_impls,
@@ -1053,6 +1094,17 @@ const FLISP_FILE_SCAN: &str = r#"
 #[cfg(all(test, target_arch = "x86_64", any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_samples_use_balanced_orders_and_exact_median_bounds() {
+        for i in (0..26).step_by(2) {
+            assert_eq!(first_in_pair(i) + first_in_pair(i + 1), 1);
+        }
+        let mut v = [2000.0, 8.0, 4.0, 5.0, 7.0, 3.0, 6.0, 2.0, 9.0, 0.0];
+        assert_eq!(median(&mut v), 5.5);
+        assert_eq!(median_interval(&v), Some((2.0, 9.0)));
+        assert_eq!(median_interval(&v[..5]), None);
+    }
 
     #[test]
     fn native_transform_matches_snapshot_semantics_with_guards() {

@@ -1,0 +1,65 @@
+(defn user-count () USize 256usize)
+(defn chunk-size () USize 32usize)
+
+(defn chunk-bound ((n USize)) USize
+  (cond
+    ((> n (shl 1usize 51u32)) (raise "OverflowError: event time exceeds 51 bits"))
+    ((< n (user-count)) n)
+    (else (+ (user-count) (/ (- n (user-count)) (chunk-size))))))
+
+(defn next-link ((cursor USize)) USize
+  (+ (user-count) (- (/ cursor (chunk-size)) 1usize)))
+
+(defn chunk-limit ((first USize) (end USize)) USize
+  (let ((next (+ first (chunk-size))))
+    (if (< end next) end next)))
+
+(defn sessions ((slots (Buffer U64)) (links (Buffer USize)) (user USize) (end USize) (digest U64)) U64
+  (let* ((first (buffer-ref links user))
+         (first-hit (buffer-ref slots first)))
+    (loop ((i (+ first 1usize)) (limit (chunk-limit first end))
+           (last (shr first-hit 13u32)) (bytes (bit-and first-hit 8191u64)) (acc digest))
+      (if (= i limit)
+          (if (= i end) (mix acc bytes)
+              (let ((next (buffer-ref links (next-link i))))
+                (recur next (chunk-limit next end) last bytes acc)))
+          (let* ((hit (buffer-ref slots i))
+                 (time (shr hit 13u32))
+                 (size (bit-and hit 8191u64))
+                 (start (shr (- (+ last 300u64) time) 63u32))
+                 (keep-mask (- start 1u64)))
+            (recur (+ i 1usize) limit time (+ (bit-and bytes keep-mask) size)
+                   (bit-or (bit-and acc keep-mask)
+                           (bit-and (mix acc bytes) (- 0u64 start)))))))))
+
+(defn store-hit! ((slots (Buffer U64)) (tails (Buffer USize)) (user USize) (slot USize) (hit U64)) Unit
+  (buffer-set! slots slot hit)
+  (buffer-set! tails user (+ slot 1usize)))
+
+(defn workload ((n USize)) U64
+  (let* ((chunks (chunk-bound n))
+         (slots (the (Buffer U64) (make-zeroed-buffer (* chunks (chunk-size)))))
+         (links (the (Buffer USize) (make-zeroed-buffer (+ (user-count) chunks))))
+         (tails (the (Buffer USize) (make-zeroed-buffer (user-count)))))
+    (loop ((i 0usize) (state 17u64) (free 0usize))
+      (if (= i n) ()
+          (let* ((next (mix state 1013904223u64))
+                 (user (as-usize (bit-and (shr next 32u32) 255u64)))
+                 (bytes (+ 64u64 (bit-and next 4095u64)))
+                 (cursor (buffer-ref tails user))
+                 (hit (bit-or (shl (as-u64 i) 13u32) bytes)))
+            (if (= (% cursor (chunk-size)) 0usize)
+                (begin
+                  (buffer-set! links (if (= cursor 0usize) user (next-link cursor)) free)
+                  (store-hit! slots tails user free hit)
+                  (recur (+ i 1usize) next (+ free (chunk-size))))
+                (begin
+                  (store-hit! slots tails user cursor hit)
+                  (recur (+ i 1usize) next free))))))
+    (checkpoint)
+    (loop ((user 0usize) (digest 0u64))
+      (if (= user (user-count)) digest
+          (let ((end (buffer-ref tails user)))
+            (recur (+ user 1usize)
+                   (if (= end 0usize) digest
+                       (sessions slots links user end (mix digest (as-u64 user))))))))))

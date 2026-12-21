@@ -57,7 +57,7 @@ Flisp ships 19 public standard library modules under `stdlib/`. A shared interna
 | `std::core` | `stdlib/core.fl` | `Option` (`Some`/`None`), `Result` (`Ok`/`Err`), `List` (`Cons`/`Nil`), `Pair`, lazy pull-based iterators `(Iter T)`, multi-form `when-not`, core control macros. |
 | `std::protocol` | `stdlib/protocol.fl` | `Eq` (`eq?`), `Hash` (`hash`, word-chunked SplitMix64/Mix13 string hashing, canonical `-0.0`/`+0.0` float hashing), `Ord` (`cmp`, IEEE 754-2019 `totalOrder` for `F32`/`F64`), `Display` (`to-string`). |
 | `std::vec` | `stdlib/vec.fl` | Growable packed `(Vec T)` with amortized O(1) push and adaptive natural-run **TimSort** (`vec-sort!`, `vec-sort-by!`) featuring lazy scratch allocation (zero scratch on sorted/reverse inputs) and galloping mode. |
-| `std::map` | `stdlib/map.fl` | **SwissTable-style 8-wide SWAR** `(HashMap K V)` with 1-byte H2 control groups packed 8-per-word, 87.5% load factor, triangular probing, in-place tombstone reclamation, and reentrancy-safe `hash-map-update!`. |
+| `std::map` | `stdlib/map.fl` | **SwissTable-style 8-wide SWAR** `(HashMap K V)` with 1-byte H2 control groups packed 8-per-word, 87.5% load factor, triangular probing, in-place tombstone reclamation, and reentrancy-safe `hash-map-update!` and `hash-map-get-or-insert-with!`. |
 | `std::collections` | `stdlib/collections.fl` | Power-of-2 bitmask `Deque`, packed min-heap `BinaryHeap`, `HashSet`, `StringBuilder`, and generic `binary-search`. |
 | `std::pvec` | `stdlib/pvec.fl` | Persistent immutable 32-way bit-partitioned trie vector `(PVec T)` with O(1) amortized tail optimization and structural sharing. |
 | `std::pmap` | `stdlib/pmap.fl` | Persistent immutable **CHAMP** (Compressed Hash-Array Mapped Prefix-tree) maps `(PMap K V)` and sets `(PSet T)` with dual 32-bit bitmaps, hardware `popcnt` indexing, hash-collision buckets, and $O(\min(|a|, |b|))$ set difference. |
@@ -73,3 +73,14 @@ Flisp ships 19 public standard library modules under `stdlib/`. A shared interna
 | `std::time` | `stdlib/time.fl` | `monotonic-now-ns`, `wall-now-ns`, `elapsed-ns`, `sleep-ms!`. |
 | `std::systems` | `stdlib/systems.fl` | Scoped `with-scratch` helpers (`scratch-prefix-sum`), RAII `bracket-resource`, `timed-measure-ns`, `par-pair`, `retry-n`. |
 | `std::test` | `stdlib/test.fl` | Unit-testing assertions (`assert-true`, `assert-false`, `assert-eq-i64`, `assert-eq-u64`, `assert-eq-str`, `assert-eq`). |
+
+### Lazy map entries and borrowed text
+
+`(hash-map-get-or-insert-with! map key factory)` returns the stored value directly. A miss calls the zero-argument factory once, then probes the current table again. If the factory inserted an equal key, its entry wins. A raised error does not leave a reserved slot or undo the factory’s own mutations.
+
+The range operations take a string owner and absolute `USize` byte offsets `[start, end)`. They reject reversed, out-of-bounds or split UTF-8 boundaries. No substring is needed to call them:
+
+- `string-range-find-ascii` takes an additional ASCII `U8` and returns its first absolute position, or `end` if absent.
+- `string-range-digits->i64` accepts nonempty ASCII digits through `I64` maximum, without a sign or whitespace. Use `string->i64` for a signed, trimmed whole string.
+- `string-range-to-lower` returns an owned string, lowercasing ASCII letters and preserving other UTF-8 bytes.
+- `std::codecs` exports `hex-decode-range`, which returns an owned byte buffer and rejects odd lengths and invalid hexadecimal digits.

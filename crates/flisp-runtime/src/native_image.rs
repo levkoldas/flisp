@@ -7,7 +7,7 @@ use flisp_codegen::runtime_abi::RuntimeHelper;
 use flisp_codegen::{ConstPoolBase, HostCompiledImage, JitModule, ModuleConstPool, TrampolineOffsets};
 use flisp_common::{Sha256, SymbolInterner, TargetTriple};
 use flisp_ir::{FuncId, NativeTypeTags, ProtocolDef, ProtocolImpl, SsaModule, Type, TypeDef, TypeFunctionDef};
-use flisp_opt::Optimization;
+use flisp_opt::{Optimization, monomorph::{NominalInstances, NominalSeed}};
 use std::collections::HashMap;
 
 /// Linked program code and data for the native runtime embedded in the same executable.
@@ -17,6 +17,7 @@ pub struct NativeProgram {
     pub(crate) symbols: SymbolInterner,
     pub(crate) tags: NativeTypeTags,
     pub(crate) eval_type_defs: Vec<TypeDef>,
+    pub(crate) eval_instances: NominalInstances,
     pub(crate) eval_type_functions: Vec<TypeFunctionDef>,
     pub(crate) eval_protocol_defs: Vec<ProtocolDef>,
     pub(crate) eval_protocol_impls: Vec<ProtocolImpl>,
@@ -25,11 +26,35 @@ pub struct NativeProgram {
     pub(crate) optimization: Optimization,
 }
 
+fn image_nominals<'a>(
+    defs: &[TypeDef], instances: &'a NominalInstances, symbols: &SymbolInterner,
+) -> Result<NominalSeed<'a>, String> {
+    fn valid_keys(ty: &Type, symbols: &SymbolInterner) -> bool {
+        if let Type::Fn { arity, .. } = ty
+            && arity.keys.iter().any(|key| key.0 as usize >= symbols.len()) {
+            return false;
+        }
+        ty.children().all(|child| valid_keys(child, symbols))
+    }
+    let seed = NominalSeed::new(defs, instances)?;
+    for layout in &defs[seed.declaration_count()..] {
+        let (source, args) = &instances[&layout.id];
+        let declaration = &defs[source.0 as usize];
+        if !args.iter().all(|arg| valid_keys(arg, symbols))
+            || layout.identity != declaration.specialized_identity(args, defs, symbols)
+            || layout.abi_identity != declaration.specialized_abi_identity(args, defs, symbols) {
+            return Err("invalid native type instance identity".into());
+        }
+    }
+    Ok(seed)
+}
+
 impl NativeProgram {
     pub fn compile(
         ssa: &SsaModule,
         symbols: SymbolInterner,
         eval_type_defs: Vec<TypeDef>,
+        eval_instances: NominalInstances,
         eval_type_functions: Vec<TypeFunctionDef>,
         eval_protocol_defs: Vec<ProtocolDef>,
         eval_protocol_impls: Vec<ProtocolImpl>,
@@ -49,13 +74,17 @@ impl NativeProgram {
         if init.is_none() && main.is_none() {
             return Err("bundle has no `main` or top-level initializer".into());
         }
+        let seed = image_nominals(&eval_type_defs, &eval_instances, &symbols)?;
+        for ty in init.iter().chain(&main) { seed.check_concrete(ty, &eval_type_defs)?; }
         let mut tags = NativeTypeTags::default();
         let code = JitModule::compile_runtime_image(ssa, ConstPoolBase::default(), &mut tags, Default::default())?;
+        for ty in &code.const_pool.eval_types { seed.check_concrete(ty, &eval_type_defs)?; }
         Ok(Self {
             code,
             symbols,
             tags,
             eval_type_defs,
+            eval_instances,
             eval_type_functions,
             eval_protocol_defs,
             eval_protocol_impls,
@@ -66,19 +95,28 @@ impl NativeProgram {
     }
 
     const MAGIC: &'static [u8; 4] = b"FLNP";
-    const FORMAT_VERSION: u32 = 2;
+    const FORMAT_VERSION: u32 = 11;
     const HEADER_LEN: usize = 4 + 4 + 32; // magic + version + sha256
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Encoder::default();
+        let mut out = Encoder(Vec::with_capacity(Self::HEADER_LEN + self.code.code.len()));
+        out.0.extend_from_slice(Self::MAGIC);
+        out.word(Self::FORMAT_VERSION);
+        out.0.resize(Self::HEADER_LEN, 0);
         out.string(TargetTriple::host().triple_str());
         out.bool(self.optimization == Optimization::Full);
         out.index(self.symbols.len());
         for id in 0..self.symbols.len() {
             out.string(self.symbols.resolve(flisp_common::SymbolId(id as u32)));
         }
-        out.list(&self.tags.exact_types(), |out, &(tag, ty)| { out.quad(tag); out.ty(ty); });
         out.list(&self.eval_type_defs, Encoder::type_def);
+        let base = self.eval_type_defs.len() - self.eval_instances.len();
+        out.list(&self.eval_type_defs[base..], |out, layout| {
+            let (def, args) = &self.eval_instances[&layout.id];
+            out.word(def.0);
+            out.list(args, Encoder::ty);
+        });
+        out.list(&self.tags.exact_types(), |out, &(tag, ty)| { out.quad(tag); out.ty(ty); });
         out.list(&self.eval_type_functions, Encoder::type_function_def);
         out.list(&self.eval_protocol_defs, Encoder::protocol_def);
         out.list(&self.eval_protocol_impls, Encoder::protocol_impl);
@@ -106,16 +144,10 @@ impl NativeProgram {
         out.list(&pool.syntaxes, Encoder::syntax);
         out.list(&pool.operate_operands, |out, operands| out.list(operands, Encoder::syntax));
         out.list(&pool.eval_types, Encoder::ty);
-        let payload = out.0;
         let mut h = Sha256::new();
-        h.update(&payload);
-        let digest = h.finalize();
-        let mut framed = Vec::with_capacity(Self::HEADER_LEN + payload.len());
-        framed.extend_from_slice(Self::MAGIC);
-        framed.extend_from_slice(&Self::FORMAT_VERSION.to_le_bytes());
-        framed.extend_from_slice(&digest.0);
-        framed.extend_from_slice(&payload);
-        framed
+        h.update(&out.0[Self::HEADER_LEN..]);
+        out.0[8..Self::HEADER_LEN].copy_from_slice(&h.finalize().0);
+        out.0
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -152,19 +184,31 @@ impl NativeProgram {
             }
         }
         input.set_symbol_count(symbols.len());
+        let eval_type_defs = input.list(84, Decoder::type_def)?;
+        let count = input.length(13)?;
+        let base = eval_type_defs.len().checked_sub(count).ok_or("invalid native type instance count")?;
+        let mut eval_instances = NominalInstances::with_capacity(count);
+        for index in base..eval_type_defs.len() {
+            let def = flisp_ir::TypeId(input.word()?);
+            let args = input.type_arguments()?;
+            eval_instances.insert(flisp_ir::TypeId(index as u32), (def, args));
+        }
+        let seed = image_nominals(&eval_type_defs, &eval_instances, &symbols)?;
         let mut tags = NativeTypeTags::default();
         for _ in 0..input.length(9)? {
             let tag = input.quad()?;
-            if !flisp_ir::native_tag_is_exact(tag) || tags.tag(&input.ty()?) != tag {
+            let ty = input.ty()?;
+            seed.check_concrete(&ty, &eval_type_defs)?;
+            if !flisp_ir::native_tag_is_exact(tag) || tags.resolve(tag).is_some() || tags.tag(&ty) != tag {
                 return Err("invalid exact type tag in native image".into());
             }
         }
-        let eval_type_defs = input.list(40, Decoder::type_def)?;
-        let eval_type_functions = input.list(16, Decoder::type_function_def)?;
+        let eval_type_functions = input.type_functions(base)?;
         let eval_protocol_defs = input.list(40, Decoder::protocol_def)?;
         let eval_protocol_impls = input.list(16, Decoder::protocol_impl)?;
         let init = input.option(Decoder::ty)?;
         let main = input.option(Decoder::ty)?;
+        for ty in init.iter().chain(&main) { seed.check_concrete(ty, &eval_type_defs)?; }
         if init.is_none() && main.is_none() { return Err("missing native image entry point".into()) }
         let code = input.bytes()?.to_vec();
         let code_len = code.len();
@@ -228,7 +272,11 @@ impl NativeProgram {
             datums: input.list(1, Decoder::datum)?,
             syntaxes: input.list(26, Decoder::syntax)?,
             operate_operands: input.list(8, |input| input.list(26, Decoder::syntax))?,
-            eval_types: input.list(1, Decoder::ty)?,
+            eval_types: input.list(1, |input| {
+                let ty = input.ty()?;
+                seed.check_concrete(&ty, &eval_type_defs)?;
+                Ok(ty)
+            })?,
         };
         input.finish()?;
         let code = HostCompiledImage::from_runtime_parts(code, func_offsets, runtime_fixups, trampolines, pool);
@@ -237,6 +285,7 @@ impl NativeProgram {
             symbols,
             tags,
             eval_type_defs,
+            eval_instances,
             eval_type_functions,
             eval_protocol_defs,
             eval_protocol_impls,
@@ -244,5 +293,70 @@ impl NativeProgram {
             main,
             optimization,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flisp_common::{DiagnosticBag, OriginTable, SourceMap};
+    use flisp_expand::{ExpandConfig, Expander};
+    use flisp_ir::TypeId;
+
+    #[test]
+    fn native_image_rejects_invalid_and_explosive_nominal_mappings() {
+        let src = "(record (Pair A B) (left A) (right B))
+                   (defn main () I64
+                     (let* ((p (make-Pair 42 0)) (q (make-Pair p p)))
+                       (Pair-left (Pair-right q))))";
+        let mut sources = SourceMap::new();
+        let file = sources.add_file("pairs.fl", src);
+        let mut symbols = SymbolInterner::new();
+        let mut origins = OriginTable::new();
+        let mut diags = DiagnosticBag::new();
+        let forms = flisp_syntax::read_all(file, src, &mut symbols, &mut origins, &mut diags);
+        let mut expander = Expander::new(ExpandConfig::default(), &mut symbols);
+        let expanded = expander.expand_module("pairs", &forms, &mut symbols, &mut origins, &mut diags);
+        let mut typed = flisp_types::TypeChecker::new().check_module(&expanded.module, &symbols, &mut diags).module;
+        let report = flisp_opt::monomorphize_module(&mut typed, &mut symbols, &mut diags);
+        assert!(!diags.has_errors(), "{}", diags.render_all(&sources, Some(&origins), Some(&symbols)));
+        let ssa = flisp_opt::lower_to_ssa(&typed, &symbols);
+        let mut program = NativeProgram::compile(
+            &ssa, symbols, typed.type_defs, report.instances, vec![], vec![], vec![], Optimization::None,
+        ).unwrap();
+        let original = NativeProgram::decode(&program.encode()).unwrap();
+        let mut rt = crate::NativeRuntime::new(crate::RuntimeConfig::default());
+        assert!(matches!(rt.run_native_program(original), Ok(crate::Value::I64(42))));
+
+        let reject = |program: &NativeProgram, expected: &str| {
+            let err = NativeProgram::decode(&program.encode()).err().expect("invalid metadata accepted");
+            assert!(err.contains(expected), "expected {expected}, got {err}");
+        };
+        let outer = program.eval_type_defs.last().unwrap().id;
+        let (source, args) = program.eval_instances[&outer].clone();
+        let Type::Named { def: inner, .. } = args[0] else { panic!("missing inner Pair") };
+        let named = |def| Type::Named { def, args: vec![] };
+        for (bad, error) in [
+            (vec![Type::Cell(Box::new(named(outer))), named(inner)], "invalid nominal type reference"),
+            (vec![named(source), named(inner)], "invalid nominal type application"),
+            (vec![Type::GenericParam(0), named(inner)], "invalid nominal type parameter"),
+            (vec![named(inner)], "invalid nominal instance arity"),
+            (program.eval_instances[&inner].1.clone(), "duplicate nominal instance"),
+            (vec![Type::String, Type::String], "invalid native type instance identity"),
+        ] {
+            program.eval_instances.insert(outer, (source, bad));
+            reject(&program, error);
+        }
+        program.eval_instances.insert(outer, (inner, args.clone()));
+        reject(&program, "invalid nominal instance declaration");
+        program.eval_instances.insert(outer, (source, args));
+        for _ in 0..16 {
+            let mut layout = program.eval_type_defs.last().unwrap().clone();
+            let previous = layout.id;
+            layout.id = TypeId(previous.0 + 1);
+            program.eval_instances.insert(layout.id, (source, vec![named(previous), named(previous)]));
+            program.eval_type_defs.push(layout);
+        }
+        reject(&program, "nominal type expansion exceeds");
     }
 }

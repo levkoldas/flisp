@@ -1,11 +1,14 @@
+mod neon;
+
 use crate::aarch64_rt::emit_aarch64_trampolines;
 use crate::debug_locations::CodeLocations;
 use crate::dwarf::{DebugLoc, DebugType};
 use crate::regalloc::{
-    Location, loop_block_order, schedule_moves, shadow_maps_with_skip,
+    BufferReservation, Location, loop_block_order, schedule_moves, shadow_maps_with_skip,
 };
 use crate::runtime_abi::{
-    ConstPoolBase, GcShadowFrame, ModuleConstPool, NativeTrapCode, RuntimeHelper, RuntimeSymbols,
+    ConstPoolBase, GcShadowFrame, ModuleConstPool, NativeTrapCode, NeedleSource, RuntimeHelper, RuntimeSymbols,
+    ScanResult, byte_scan,
 };
 use crate::trampolines::TrampolineOffsets;
 use crate::x86_64::{DirectRelocKind, intrinsic_extra_info};
@@ -81,6 +84,38 @@ struct A64Operands<'a> {
     frame: A64Frame,
 }
 
+struct FusedCompare {
+    fp: Option<FloatWidth>,
+    code: u8,
+    name: &'static str,
+    lhs: ValueId,
+    rhs: ValueId,
+}
+
+struct XReg(u8);
+
+impl Display for XReg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == 31 { f.write_str("xzr") } else { write!(f, "x{}", self.0) }
+    }
+}
+
+fn scalar_bits(c: &SsaConst) -> Option<u64> {
+    Some(match c {
+        SsaConst::Unit => 0,
+        SsaConst::Int(v, width) => {
+            let shift = 64 - width.bits();
+            (((*v as u64) << shift) as i64 >> shift) as u64
+        }
+        SsaConst::UInt(v, width) => *v & (u64::MAX >> (64 - width.bits())),
+        SsaConst::Bool(b) => *b as u64,
+        SsaConst::Char(ch) => *ch as u64,
+        SsaConst::Float(v, FloatWidth::F32) => u64::from((*v as f32).to_bits()),
+        SsaConst::Float(v, FloatWidth::F64) => v.to_bits(),
+        _ => return None,
+    })
+}
+
 enum ArmObjectConstant {
     String(String),
     BigInt(bool, Vec<u32>),
@@ -97,7 +132,8 @@ pub(crate) fn supports_intrinsic<'a>(
     operands: impl Iterator<Item = &'a Type>,
     result: &Type,
 ) -> bool {
-    ScalarOp::select(op, operands, result).is_some()
+    matches!(op, Intrinsic::ReduceOrdered | Intrinsic::ReduceFast)
+        || ScalarOp::select(op, operands, result).is_some()
 }
 
 enum ScalarOp {
@@ -370,8 +406,7 @@ impl Aarch64Codegen {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
-    pub(crate) fn new_hosted_relocatable(const_base: ConstPoolBase, alloc_profiling: bool) -> Self {
+    pub fn new_hosted_relocatable(const_base: ConstPoolBase, alloc_profiling: bool) -> Self {
         Self {
             has_runtime: true,
             hosted_runtime: true,
@@ -420,13 +455,13 @@ impl Aarch64Codegen {
 
     pub(crate) fn compile_functions<'a>(
         &mut self,
-        functions: impl Iterator<Item = &'a SsaFunction>,
+        functions: impl Iterator<Item = &'a SsaFunction> + Clone,
         static_executable: bool,
     ) -> Result<CompiledAarch64, String> {
         self.emit_functions(functions, static_executable, None, &mut NativeTypeTags::default())
     }
 
-    pub(crate) fn compile_functions_managed<'a>(
+    pub fn compile_functions_managed<'a>(
         &mut self,
         functions: impl Iterator<Item = &'a SsaFunction> + Clone,
         type_tags: &mut NativeTypeTags,
@@ -436,7 +471,7 @@ impl Aarch64Codegen {
 
     fn emit_functions<'a>(
         &mut self,
-        functions: impl Iterator<Item = &'a SsaFunction>,
+        functions: impl Iterator<Item = &'a SsaFunction> + Clone,
         static_executable: bool,
         signatures: Option<&HashMap<FuncId, &SsaFunction>>,
         type_tags: &mut NativeTypeTags,
@@ -477,6 +512,7 @@ impl Aarch64Codegen {
             );
         }
 
+        let shadow = crate::regalloc::ShadowAnalysis::new(functions.clone(), self.hosted_runtime);
         let scalar_check = static_executable && !self.has_runtime;
         for func in functions {
             func_arities.insert(func.id, func.params.len());
@@ -506,6 +542,7 @@ impl Aarch64Codegen {
                 type_tags,
                 scalar_check,
                 global_relocations.as_mut(),
+                &shadow,
             )?;
             if let Some(locations) = &mut self.locations {
                 locations.end_function(self.words.len() * 4);
@@ -661,11 +698,17 @@ impl Aarch64Codegen {
         type_tags: &mut NativeTypeTags,
         static_executable: bool,
         mut global_relocations: Option<&mut Vec<(usize, BindingId)>>,
+        shadow: &crate::regalloc::ShadowAnalysis,
     ) -> Result<(), String> {
         let fn_start_byte = self.words.len() * 4;
-        if self.try_emit_neon_idiom(func) {
-            self.record_simd(func, fn_start_byte);
-            return Ok(());
+        if let [LoopVectorIdiom::VectorLoop { plan, .. }] = func.vector_idioms.as_slice() {
+            if self.try_emit_neon_plan(func, plan) {
+                return Ok(());
+            }
+        } else {
+            let complete = self.try_emit_neon_idiom(func);
+            if self.words.len() * 4 != fn_start_byte { self.record_simd(func, fn_start_byte); }
+            if complete { return Ok(()); }
         }
 
         // Pre-scan uses, small 12-bit immediates, fused compares, MADD, and ADD/SUB #imm12 BEFORE
@@ -674,9 +717,15 @@ impl Aarch64Codegen {
         let mut needs_record = false;
         let mut max_temp_bytes = 0u32;
         let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
-        let mut small_consts: HashMap<ValueId, u32> = HashMap::new();
+        let mut literals = HashMap::new();
+        let mut small_consts = HashMap::new();
+        let mut select_regions = HashMap::new();
         for bb in &func.blocks {
-            for inst in &bb.insts {
+            let mut region_start = 0;
+            for (idx, inst) in bb.insts.iter().enumerate() {
+                if let InstOp::Const(SsaConst::String(text)) = &inst.op {
+                    literals.insert(inst.result, (text.as_str(), 0));
+                }
                 let (calls, temp_words) = match &inst.op {
                     InstOp::CallDirect { .. } | InstOp::CallIndirect { .. } => (true, 0),
                     _ if !self.has_runtime => (false, 0),
@@ -695,19 +744,22 @@ impl Aarch64Codegen {
                         _ if supports_intrinsic(*op, args.iter().map(|v| &val_types[v]), &inst.ty) => (false, 0),
                         _ => (true, args.len()),
                     },
-                    _ => (crate::regalloc::inst_clobbers_caller_saved(&inst.op), 0),
+                    _ => (crate::regalloc::inst_clobbers_caller_saved(&inst.op, &val_types), 0),
                 };
                 needs_record |= calls;
                 max_temp_bytes = max_temp_bytes.max((temp_words * 8) as u32);
-                if let InstOp::Const(ref c) = inst.op {
-                    match c {
-                        SsaConst::Int(v, w) if w.bits() == 64 && (0..4096).contains(v) => {
-                            small_consts.insert(inst.result, *v as u32);
-                        }
-                        SsaConst::UInt(v, w) if w.bits() == 64 && *v < 4096 => {
-                            small_consts.insert(inst.result, *v as u32);
-                        }
-                        _ => {}
+                if calls || !inst.effect.is_pure() {
+                    region_start = idx + 1;
+                } else if let InstOp::Select { cond, .. } = inst.op {
+                    select_regions.insert(cond, (bb.id, region_start));
+                } else if let InstOp::Const(c) = &inst.op
+                    && let Some(bits) = scalar_bits(c)
+                    && (bits == 0 || !matches!(c, SsaConst::Float(..)))
+                {
+                    let n = bits as i64;
+                    let magnitude = n.unsigned_abs();
+                    if magnitude < 4096 || (magnitude & 4095 == 0 && magnitude >> 12 < 4096) {
+                        small_consts.insert(inst.result, n as i32);
                     }
                 }
                 visit_inst_operands(&inst.op, |u| {
@@ -720,51 +772,76 @@ impl Aarch64Codegen {
             });
         }
 
-        let mut folded_consts: HashSet<ValueId> = HashSet::new();
-        let mut fused_cmps: HashMap<ValueId, (Option<FloatWidth>, u8, &'static str, ValueId, ValueId)> = HashMap::new();
+        let imm12 = |v| small_consts.get(&v).map(|&n| n as u32).filter(|&n| n < 4096);
+        let immediate_shift = |op: Intrinsic, args: &[ValueId], ty: &Type| {
+            if !matches!(op, Intrinsic::Shl | Intrinsic::Shr) {
+                return None;
+            }
+            let ScalarOp::Shift(w, left) = ScalarOp::select(op, args.iter().map(|v| &val_types[v]), ty)? else {
+                return None;
+            };
+            let count = imm12(args[1])?;
+            (count < w.bits()).then_some((w, left, count))
+        };
+        let mut folded_uses = HashMap::<ValueId, usize>::new();
+        let mut fused_cmps = HashMap::new();
         let mut skipped_insts: HashSet<ValueId> = HashSet::new();
+        let tables = crate::byte_tables::plan(func, &val_types, &use_counts,
+            |v| small_consts.get(&v).map(|&n| n as u64), &mut skipped_insts, &mut folded_uses);
+        let mut table_patches = Vec::with_capacity(tables.sites.len());
         let mut fused_madds: HashMap<ValueId, (ValueId, ValueId, ValueId)> = HashMap::new();
         let mut folded_imm_alu: HashMap<ValueId, (bool, ValueId, u32)> = HashMap::new();
         let mut fused_ldps: HashMap<ValueId, (ValueId, u32, ValueId)> = HashMap::new();
 
         for bb in &func.blocks {
-            // Fused compare feeding a single Branch at block end.
-            if let Terminator::Branch { cond, .. } = bb.term {
-                if use_counts.get(&cond).copied().unwrap_or(0) == 1 {
-                    if let Some(last_inst) = bb.insts.last() {
-                        if last_inst.result == cond {
-                            if let InstOp::Intrinsic { op, ref args } = last_inst.op {
-                                if args.len() == 2 {
-                                    if let Some(ScalarOp::Compare(fp, ccode, cname)) =
-                                        ScalarOp::select(op, args.iter().map(|v| &val_types[v]), &last_inst.ty)
-                                    {
-                                        fused_cmps.insert(cond, (fp, ccode, cname, args[0], args[1]));
-                                        skipped_insts.insert(cond);
-                                        if fp.is_none()
-                                            && small_consts.contains_key(&args[1])
-                                            && use_counts.get(&args[1]).copied().unwrap_or(0) == 1
-                                        {
-                                            folded_consts.insert(args[1]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // Consecutive MADD and ADD/SUB #imm12 fusions (independent of register allocation).
             let mut idx = 0usize;
             while idx < bb.insts.len() {
                 let inst = &bb.insts[idx];
-                if skipped_insts.contains(&inst.result) {
+                if !tables.sites.is_empty() && (skipped_insts.contains(&inst.result) || tables.sites.contains_key(&inst.result)) {
                     idx += 1;
                     continue;
                 }
+                if let InstOp::Select { then_val, else_val, .. } = inst.op {
+                    for arm in [then_val, else_val] {
+                        if small_consts.get(&arm) == Some(&0) {
+                            *folded_uses.entry(arm).or_default() += 1;
+                        }
+                    }
+                }
+                if let InstOp::Intrinsic { op, args } = &inst.op
+                    && inst.ty == Type::Bool && inst.effect.is_pure()
+                    && use_counts.get(&inst.result) == Some(&1)
+                    && (select_regions.get(&inst.result).is_some_and(|&(id, start)| id == bb.id && idx >= start)
+                        || idx + 1 == bb.insts.len() && matches!(bb.term, Terminator::Branch { cond, .. } if cond == inst.result))
+                    && let &[mut lhs, mut rhs] = args.as_slice()
+                {
+                    let op = if !small_consts.contains_key(&rhs) && small_consts.contains_key(&lhs) {
+                        std::mem::swap(&mut lhs, &mut rhs);
+                        match *op {
+                            Intrinsic::Lt => Intrinsic::Gt,
+                            Intrinsic::Le => Intrinsic::Ge,
+                            Intrinsic::Gt => Intrinsic::Lt,
+                            Intrinsic::Ge => Intrinsic::Le,
+                            other => other,
+                        }
+                    } else {
+                        *op
+                    };
+                    if let Some(ScalarOp::Compare(fp, code, name)) =
+                        ScalarOp::select(op, [&val_types[&lhs], &val_types[&rhs]].into_iter(), &inst.ty)
+                    {
+                        fused_cmps.insert(inst.result, FusedCompare { fp, code, name, lhs, rhs });
+                        skipped_insts.insert(inst.result);
+                        if small_consts.contains_key(&rhs) {
+                            *folded_uses.entry(rhs).or_default() += 1;
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                }
                 if idx + 1 < bb.insts.len() {
                     let next = &bb.insts[idx + 1];
-                    if !skipped_insts.contains(&next.result)
-                        && !crate::regalloc::inst_may_gc(&inst.op)
+                    if !crate::regalloc::inst_may_gc(&inst.op)
                         && !crate::regalloc::inst_may_gc(&next.op)
                         && let (
                             InstOp::Intrinsic { op: Intrinsic::IntMul, args: margs },
@@ -791,93 +868,67 @@ impl Aarch64Codegen {
                         }
                     }
                 }
-                if let InstOp::Intrinsic { op, ref args } = inst.op {
-                    if args.len() == 2 && matches!(inst.ty, Type::Int(w) if w.bits() == 64) {
-                        if op == Intrinsic::IntAdd {
-                            if let Some(&imm) = small_consts.get(&args[1]) {
-                                if use_counts.get(&args[1]).copied().unwrap_or(0) == 1 {
-                                    folded_consts.insert(args[1]);
-                                    folded_imm_alu.insert(inst.result, (true, args[0], imm));
-                                }
-                            } else if let Some(&imm) = small_consts.get(&args[0]) {
-                                if use_counts.get(&args[0]).copied().unwrap_or(0) == 1 {
-                                    folded_consts.insert(args[0]);
-                                    folded_imm_alu.insert(inst.result, (true, args[1], imm));
-                                }
-                            }
-                        } else if op == Intrinsic::IntSub {
-                            if let Some(&imm) = small_consts.get(&args[1]) {
-                                if use_counts.get(&args[1]).copied().unwrap_or(0) == 1 {
-                                    folded_consts.insert(args[1]);
-                                    folded_imm_alu.insert(inst.result, (false, args[0], imm));
-                                }
-                            }
+                if let InstOp::Intrinsic { op, args } = &inst.op {
+                    if immediate_shift(*op, args, &inst.ty).is_some() {
+                        *folded_uses.entry(args[1]).or_default() += 1;
+                    } else if matches!(op, Intrinsic::IntAdd | Intrinsic::IntSub)
+                        && matches!(inst.ty, Type::Int(w) if w.bits() == 64)
+                        && let &[a, b] = args.as_slice()
+                    {
+                        let add = *op == Intrinsic::IntAdd;
+                        let immediate = imm12(b).map(|n| (a, b, n))
+                            .or_else(|| if add { imm12(a).map(|n| (b, a, n)) } else { None });
+                        if let Some((lhs, rhs, imm)) = immediate {
+                            *folded_uses.entry(rhs).or_default() += 1;
+                            folded_imm_alu.insert(inst.result, (add, lhs, imm));
                         }
                     }
                 }
                 idx += 1;
             }
         }
-        let mut pre_skip: HashSet<ValueId> = skipped_insts.clone();
-        pre_skip.extend(folded_consts.iter().copied());
-
-        let mut entry_regs = ARG_REGS;
-        let mut entry_count = ARG_REGS.len();
-        let mut reserved = 0u32;
-        let mut param_words = func.params.len();
-        let mut slice_len_loc = HashMap::new();
-        let mut slice_slots = 0u32;
-        if !self.has_runtime {
-            param_words = 0;
-            for (idx, &(pv, ref ty)) in func.params.iter().enumerate() {
-                if let Some(&src) = ARG_REGS.get(param_words) {
-                    entry_regs[idx] = src;
-                } else {
-                    entry_count = entry_count.min(idx);
-                }
-                param_words += 1;
-                if matches!(ty, Type::Slice(_) | Type::ReadSlice(_)) {
-                    if use_counts.contains_key(&pv) {
-                        if !needs_record && let Some(&reg) = ARG_REGS.get(param_words) {
-                            slice_len_loc.insert(pv, Location::Reg(reg));
-                            reserved |= 1 << reg;
-                        } else {
-                            slice_slots += 1;
-                        }
-                    }
-                    param_words += 1;
-                }
-            }
+        skipped_insts.extend(folded_uses.into_iter().filter_map(|(v, count)| (use_counts[&v] == count).then_some(v)));
+        let folded = if self.has_runtime {
+            crate::runtime_abi::fold_intrinsics(func, self.hosted_runtime, &val_types, &use_counts, &mut skipped_insts)
+        } else { HashMap::new() };
+        let strings = crate::runtime_abi::StringPlan::build(
+            func, literals, &use_counts, &mut skipped_insts,
+            &folded, self.hosted_runtime.then_some((&mut self.const_pool, self.const_base)),
+        );
+        let terminal_buffers = crate::runtime_abi::terminal_byte_buffers(func, self.hosted_runtime, &use_counts);
+        for plan in folded.values() {
+            max_temp_bytes = max_temp_bytes.max(plan.args.len() as u32 * 8);
         }
-        let mut caller_regs = ARG_REGS;
-        let mut reg_count = ARG_REGS.len();
-        if reserved != 0 {
-            reg_count = 0;
-            for reg in ARG_REGS {
-                if reserved & (1 << reg) == 0 {
-                    caller_regs[reg_count] = reg;
-                    reg_count += 1;
-                }
-            }
-        }
-        let aarch64_inline = |op: Intrinsic, args: &[ValueId], res_ty: &Type, vt: &HashMap<ValueId, Type>| {
-            supports_intrinsic(op, args.iter().map(|v| &vt[v]), res_ty)
+        let param_words = func.params.len() + if self.has_runtime {
+            0
+        } else {
+            func.params.iter().filter(|(_, ty)| matches!(ty, Type::Slice(_) | Type::ReadSlice(_))).count()
+        };
+        let checked_text = |id, op| matches!(op, Intrinsic::StrByteLen | Intrinsic::StrByteAt) && folded.contains_key(&id);
+        let aarch64_inline = |id, op: Intrinsic, args: &[ValueId], res_ty: &Type, vt: &HashMap<ValueId, Type>| {
+            strings.inline.contains_key(&id) || !checked_text(id, op) && supports_intrinsic(op, args.iter().map(|v| &vt[v]), res_ty)
         };
         let ra = crate::regalloc::linear_scan_alloc_with_predicate(
             func,
-            &caller_regs[..reg_count],
+            &val_types,
+            &ARG_REGS,
             &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
-            &pre_skip,
+            &mut skipped_insts,
             Some(&aarch64_inline),
             self.has_runtime,
             self.hosted_runtime,
-            &entry_regs[..entry_count],
+            !self.has_runtime,
+            &ARG_REGS,
             Some(0),
+            (self.hosted_runtime && !self.alloc_profiling).then_some(&|v| small_consts.get(&v).map(|&n| n as u64)),
+            shadow,
         );
+        let slice_len_loc = ra.slice_lengths;
         let use_shadow_frame = self.has_runtime && !ra.gc_shadow_vals.is_empty();
         let mut slots = ra.locations;
         let volatile = |v: &ValueId| matches!(slots.get(v), Some(Location::Reg(0..=15)));
-        if use_shadow_frame && self.hosted_runtime {
+        let entry_helper = use_shadow_frame || ra.allocation_window;
+        if entry_helper && self.hosted_runtime {
             let staged = func.params.iter().take(ARG_REGS.len())
                 .filter(|(v, _)| use_counts.contains_key(v) && volatile(v)).count();
             let result = func.blocks.iter().any(|bb| matches!(bb.term, Terminator::Return(v) if volatile(&v)));
@@ -886,15 +937,15 @@ impl Aarch64Codegen {
         let shadow_header_bytes = if use_shadow_frame { std::mem::size_of::<GcShadowFrame>() as u32 } else { 0 };
         let shadow_bytes = shadow_header_bytes + ra.gc_shadow_count as u32 * 8;
         let mut saved_mask = 0u32;
-        for loc in slots.values() {
+        for loc in slots.values().chain(slice_len_loc.values()) {
             if let Location::Reg(reg @ 19..=28) = *loc {
                 saved_mask |= 1 << reg;
             }
         }
         let saved_bytes = saved_mask.count_ones() * 8;
         let temp_base = ra.frame_bytes + saved_bytes;
-        let mut slice_len_base = temp_base + max_temp_bytes;
-        let shadow_base = slice_len_base + slice_slots * 8;
+        let window = temp_base + max_temp_bytes;
+        let shadow_base = window + u32::from(ra.allocation_window) * 8;
         let local_bytes = (shadow_base + shadow_bytes).next_multiple_of(16);
         let incoming = stack_arg_bytes(param_words);
         let widest_tail = func.blocks.iter().filter_map(|block| match &block.term {
@@ -926,13 +977,15 @@ impl Aarch64Codegen {
         let stack_slot = |off: u32| Location::StackSlot(-((off - saved_bytes + 8) as i32));
         for &(i, v) in &ra.gc_shadow_vals {
             let off = shadow_base + shadow_header_bytes + i as u32 * 8;
-            slots.insert(v, stack_slot(off));
+            slots.entry(v).or_insert_with(|| stack_slot(off));
         }
         if use_shadow_frame {
             self.emit_mov_imm64(9, 0);
             self.emit_stack(false, 9, shadow_base + 16);
-            for i in 0..ra.gc_shadow_count as u32 {
-                self.emit_stack(false, 9, shadow_base + shadow_header_bytes + i * 8);
+            if !self.hosted_runtime {
+                for i in 0..ra.gc_shadow_count as u32 {
+                    self.emit_stack(false, 9, shadow_base + shadow_header_bytes + i * 8);
+                }
             }
             self.emit_mov_imm64(9, ra.gc_shadow_count as u64);
             self.emit_stack(false, 9, shadow_base + 8);
@@ -970,7 +1023,7 @@ impl Aarch64Codegen {
                     self.emit_move(dst, src, saved_bytes);
                     return;
                 }
-                if use_shadow_frame && let Location::Reg(reg) = src {
+                if entry_helper && let Location::Reg(reg) = src {
                     if self.hosted_runtime {
                         self.emit_stack(false, reg, staged);
                         src = stack_slot(staged);
@@ -987,18 +1040,20 @@ impl Aarch64Codegen {
             if let Some(&loc) = slots.get(&pv) {
                 assign(idx, loc);
             }
-            if slice {
-                let len = *slice_len_loc.entry(pv).or_insert_with(|| {
-                    let off = slice_len_base;
-                    slice_len_base += 8;
-                    stack_slot(off)
-                });
+            if let Some(&len) = slice_len_loc.get(&pv) {
                 assign(idx + 1, len);
             }
         }
-        if use_shadow_frame {
-            self.emit_add_sp_imm(0, shadow_base);
+        if entry_helper {
+            if use_shadow_frame {
+                self.emit_add_sp_imm(0, shadow_base);
+            } else {
+                self.emit_mov_imm64(0, 0);
+            }
             self.emit_runtime_call(RuntimeHelper::ShadowPush);
+            if ra.allocation_window {
+                self.emit_stack(false, 0, window);
+            }
         }
         schedule_moves(&mut pending, Location::Reg(17), |dst, src| self.emit_move(dst, src, saved_bytes));
         for &(pv, ref ty) in &func.params {
@@ -1010,11 +1065,33 @@ impl Aarch64Codegen {
             }
         }
         let operands = A64Operands { slots: &slots, types: &val_types, slice_lengths: &slice_len_loc, frame };
+        let emit_fused_cmp = |cg: &mut Self, cmp: &FusedCompare, arms: &[(ValueId, u8)]| {
+            let load = |cg: &mut Self, v, scratch| {
+                arms.iter().find(|&&(value, reg)| value == v && reg != 31)
+                    .map_or_else(|| cg.load_value(v, &slots, scratch, saved_bytes), |&(_, reg)| reg)
+            };
+            let a = load(cg, cmp.lhs, 10);
+            if let Some(&imm) = small_consts.get(&cmp.rhs) {
+                if let Some(w) = cmp.fp {
+                    cg.emit_fcmp(w, a, None);
+                } else {
+                    cg.emit_cmp_imm(a, imm.unsigned_abs(), imm < 0);
+                }
+            } else {
+                let b = if cmp.lhs == cmp.rhs { a } else { load(cg, cmp.rhs, 11) };
+                if let Some(w) = cmp.fp {
+                    cg.emit_fcmp(w, a, Some(b));
+                } else {
+                    cg.emit_cmp(a, b);
+                }
+            }
+        };
 
         let shadow_maps = use_shadow_frame.then(|| {
-            shadow_maps_with_skip(func, &ra.rpo, &ra.gc_shadow_vals, &pre_skip, Some(&aarch64_inline))
+            shadow_maps_with_skip(func, &val_types, &ra.rpo, &ra.gc_shadow_vals, &skipped_insts, Some(&aarch64_inline), shadow)
         });
 
+        let aggregate_base = crate::runtime_abi::aggregate_base(self.hosted_runtime);
         // Post-regalloc adjacent 8-byte LoadField -> LDP fusion (requires finalized `slots`).
         for bb in &func.blocks {
             let mut idx = 0usize;
@@ -1032,7 +1109,7 @@ impl Aarch64Codegen {
                         InstOp::LoadField { obj: o2, offset: off2, .. },
                     ) = (&inst.op, &next.op)
                 {
-                    let byte_off = *off1 + 16;
+                    let byte_off = *off1 + aggregate_base;
                     if o1 == o2 && off1 % 8 == 0 && *off2 == *off1 + 8 && byte_off <= 504 {
                         let d1 = Self::pair_reg(slots.get(&inst.result).copied().unwrap_or(Location::Reg(10)), 10);
                         let d2 = Self::pair_reg(slots.get(&next.result).copied().unwrap_or(Location::Reg(11)), 11);
@@ -1076,18 +1153,48 @@ impl Aarch64Codegen {
                 writeln!(listing, "  .bb{}:", bid.0).unwrap();
             }
 
+            let mut reservation = None;
             for (iidx, inst) in bb.insts.iter().enumerate() {
                 if static_executable && !supports_scalar_type(&inst.ty) {
                     return Err(format!("unsupported AArch64 type {:?} in `{}`", inst.ty, func.name));
                 }
-                if skipped_insts.contains(&inst.result) || folded_consts.contains(&inst.result) {
+                if skipped_insts.contains(&inst.result) {
                     continue;
                 }
                 let start = self.words.len() * 4;
-                if let Some(maps) = &shadow_maps {
-                    if let Some(&id) = maps.sites.get(&(bid, iidx)) {
-                        self.emit_shadow_map(shadow_base, id, &maps.masks[id], &mut shadow_patches);
+                if ra.allocation_window && reservation.is_none() {
+                    if let Some(plan) = ra.buffers.get(&inst.result) {
+                        let done = self.emit_buffer(plan, inst.result, window, &operands);
+                        reservation = Some((iidx + 1, done));
+                    } else if let Some(group) = crate::regalloc::Reservation::plan(func, &bb.insts[iidx..]) {
+                        let (count, done) = self.emit_reservation(&group, window, &operands);
+                        reservation = Some((iidx + count, done));
                     }
+                }
+                let map = shadow_maps.as_ref().and_then(|maps| {
+                    let id = *maps.sites.get(&(bid, iidx))?;
+                    Some((id, maps.masks[id].as_slice()))
+                });
+                let cold_moves = |cg: &mut Self, load| {
+                    if let Some((_, mask)) = map {
+                        for &(slot, reg) in &ra.cold_regs {
+                            if mask[slot / 64] & (1 << (slot % 64)) != 0 {
+                                cg.emit_stack(load, reg, shadow_base + shadow_header_bytes + slot as u32 * 8);
+                            }
+                        }
+                    }
+                };
+                if reservation.is_some() {
+                    cold_moves(self, false);
+                }
+                let mut publish = |cg: &mut Self| {
+                    if let Some((id, mask)) = map {
+                        cg.emit_shadow_map(shadow_base, id, mask, &mut shadow_patches);
+                    }
+                };
+                if !matches!(inst.op, InstOp::Intrinsic { .. } | InstOp::CheckedLoad { .. }
+                        | InstOp::CheckedStore { .. } | InstOp::UncheckedLoad { .. }) {
+                    publish(self);
                 }
                 let loc = slots.get(&inst.result).copied().unwrap_or(Location::Reg(9));
                 let dst = Self::result_reg(loc);
@@ -1097,13 +1204,7 @@ impl Aarch64Codegen {
                     let d1 = Self::pair_reg(loc, 10);
                     let d2 = Self::pair_reg(loc2, 11);
                     let or = self.load_value(obj, &slots, 9, saved_bytes);
-                    let imm7 = (byte_off / 8) & 0x7F;
-                    let w = 0xA940_0000
-                        | (imm7 << 15)
-                        | (u32::from(d2) << 10)
-                        | (u32::from(or) << 5)
-                        | u32::from(d1);
-                    self.emit(w, format_args!("ldp x{d1}, x{d2}, [x{or}, #{byte_off}]"));
+                    self.emit_gpr_pair(true, or, byte_off, d1, d2);
                     self.store_result(loc, d1, saved_bytes);
                     self.store_result(loc2, d2, saved_bytes);
                     if let Some(locations) = &mut self.locations {
@@ -1193,18 +1294,9 @@ impl Aarch64Codegen {
                         }
                         SsaConst::NullRef if self.has_runtime => self.emit_mov_imm64(dst, 0),
                         _ => {
-                            let imm: u64 = match c {
-                                SsaConst::Unit => 0,
-                                SsaConst::Int(v, width) => {
-                                    let shift = 64 - width.bits();
-                                    (((*v as u64) << shift) as i64 >> shift) as u64
-                                }
-                                SsaConst::UInt(v, width) => *v & (u64::MAX >> (64 - width.bits())),
-                                SsaConst::Bool(b) => *b as u64,
-                                SsaConst::Char(ch) => *ch as u64,
-                                SsaConst::Float(v, FloatWidth::F32) => u64::from((*v as f32).to_bits()),
-                                SsaConst::Float(v, FloatWidth::F64) => v.to_bits(),
-                                _ if static_executable || self.has_runtime => {
+                            let imm = match scalar_bits(c) {
+                                Some(bits) => bits,
+                                None if static_executable || self.has_runtime => {
                                     return Err(format!("unsupported AArch64 literal {c:?} in `{}`", func.name));
                                 }
                                 _ => 0,
@@ -1216,21 +1308,35 @@ impl Aarch64Codegen {
                         let sr = self.load_value(*src, &slots, 10, saved_bytes);
                         self.emit_mov_rr(dst, sr);
                     }
+                    InstOp::Select { .. } | InstOp::Intrinsic { .. } if tables.sites.contains_key(&inst.result) => {
+                        let (byte, table, width) = tables.sites[&inst.result];
+                        let index = self.load_value(byte, &slots, 10, saved_bytes);
+                        table_patches.push((self.words.len(), table));
+                        self.emit(0x1000_0011, format_args!("adr x17, .byte_table_{table}"));
+                        self.emit_load_element(dst, 17, index, width.bits() / 8, &Type::Int(width));
+                    }
                     InstOp::Select {
                         cond,
                         then_val,
                         else_val,
                     } => {
-                        let cr = self.load_value(*cond, &slots, 10, saved_bytes);
-                        let tr = self.load_value(*then_val, &slots, 11, saved_bytes);
-                        let er = self.load_value(*else_val, &slots, 16, saved_bytes);
-                        let cmp = 0xF100_001F | ((cr as u32) << 5);
-                        self.emit(cmp, format_args!("cmp x{cr}, #0"));
-                        let csel = 0x9A80_1000
-                            | ((er as u32) << 16)
-                            | ((tr as u32) << 5)
-                            | (dst as u32);
-                        self.emit(csel, format_args!("csel x{dst}, x{tr}, x{er}, ne"));
+                        let mut arm = |v, scratch| {
+                            if small_consts.get(&v) == Some(&0) { 31 }
+                            else { self.load_value(v, &slots, scratch, saved_bytes) }
+                        };
+                        let tr = arm(*then_val, 16);
+                        let er = if then_val == else_val { tr } else { arm(*else_val, 17) };
+                        let (code, name) = if let Some(cmp) = fused_cmps.get(cond) {
+                            emit_fused_cmp(self, cmp, &[(*then_val, tr), (*else_val, er)]);
+                            (cmp.code, cmp.name)
+                        } else {
+                            let cr = self.load_value(*cond, &slots, 10, saved_bytes);
+                            self.emit_cmp_imm(cr, 0, false);
+                            (1, "ne")
+                        };
+                        let csel = 0x9A80_0000 | (u32::from(code) << 12)
+                            | (u32::from(er) << 16) | (u32::from(tr) << 5) | u32::from(dst);
+                        self.emit(csel, format_args!("csel x{dst}, {}, {}, {name}", XReg(tr), XReg(er)));
                     }
                     InstOp::AllocRecord { fields, .. } if self.has_runtime => {
                         let bitmap_off = self.emit_aggregate_staging(
@@ -1239,7 +1345,9 @@ impl Aarch64Codegen {
                         self.emit_mov_imm64(0, fields.len() as u64);
                         self.emit_add_sp_imm(1, bitmap_off);
                         self.emit_add_sp_imm(2, temp_base);
-                        self.emit_mov_imm64(3, if self.alloc_profiling { u64::from(inst.origin.0) } else { 0 });
+                        if self.hosted_runtime {
+                            self.emit_mov_imm64(3, crate::runtime_abi::constructor_token(func, inst, self.alloc_profiling));
+                        }
                         self.emit_runtime_call(RuntimeHelper::AllocRecord);
                         self.emit_mov_rr(dst, 0);
                     }
@@ -1251,31 +1359,32 @@ impl Aarch64Codegen {
                         self.emit_mov_imm64(1, fields.len() as u64);
                         self.emit_add_sp_imm(2, bitmap_off);
                         self.emit_add_sp_imm(3, temp_base);
-                        self.emit_mov_imm64(4, if self.alloc_profiling { u64::from(inst.origin.0) } else { 0 });
+                        if self.hosted_runtime {
+                            self.emit_mov_imm64(4, crate::runtime_abi::constructor_token(func, inst, self.alloc_profiling));
+                        }
                         self.emit_runtime_call(RuntimeHelper::AllocSum);
                         self.emit_mov_rr(dst, 0);
                     }
                     InstOp::LoadField { obj, offset, .. } => {
                         let or = self.load_value(*obj, &slots, 10, saved_bytes);
-                        self.emit_ldr_offset(dst, or, *offset + 16);
+                        self.emit_ldr_offset(dst, or, *offset + aggregate_base);
                     }
                     InstOp::StoreField { obj, offset, value, needs_write_barrier } => {
                         let or = self.load_value(*obj, &slots, 10, saved_bytes);
                         let vr = self.load_value(*value, &slots, 11, saved_bytes);
-                        self.emit_str_offset(vr, or, *offset + 16);
+                        self.emit_str_offset(vr, or, *offset + aggregate_base);
                         if *needs_write_barrier && self.has_runtime {
-                            self.emit_runtime_pair(or, 1, vr);
-                            self.emit_runtime_call(RuntimeHelper::WriteBarrier);
+                            self.emit_write_barrier(or, vr, false, None, None);
                         }
                         self.emit_mov_imm64(dst, 0);
                     }
                     InstOp::LoadTag(obj) => {
                         let or = self.load_value(*obj, &slots, 10, saved_bytes);
-                        self.emit_ldr_offset(dst, or, 16);
+                        self.emit_ldr_offset(dst, or, aggregate_base);
                     }
                     InstOp::LoadVariantField { obj, index, .. } => {
                         let or = self.load_value(*obj, &slots, 10, saved_bytes);
-                        self.emit_ldr_offset(dst, or, 24 + (*index) * 8);
+                        self.emit_ldr_offset(dst, or, aggregate_base + 8 + (*index) * 8);
                     }
                     InstOp::MakeClosure { func: tfid, captures }
                         if captures.is_empty() && self.object_constants.is_some() =>
@@ -1477,14 +1586,9 @@ impl Aarch64Codegen {
                         self.emit_runtime_call(RuntimeHelper::ExitScratch);
                         self.emit_mov_imm64(dst, 0);
                     }
-                    InstOp::SliceLen(sv) if self.has_runtime => {
+                    InstOp::SliceLen(sv) if self.has_runtime || !static_executable => {
                         let sr = self.load_value(*sv, &slots, 10, saved_bytes);
                         self.emit_ldr_offset(dst, sr, 8);
-                    }
-                    InstOp::SliceLen(sv) if !static_executable => {
-                        if let Some(&loc) = slice_len_loc.get(sv) {
-                            self.emit_move(Location::Reg(dst), loc, saved_bytes);
-                        }
                     }
                     InstOp::SliceDataPtr { slice, .. } if self.has_runtime => {
                         let sr = self.load_value(*slice, &slots, 10, saved_bytes);
@@ -1503,15 +1607,17 @@ impl Aarch64Codegen {
                         let elem_stride = native_element_stride(elem_ty);
                         let sr = self.load_value(*slice, &slots, 10, saved_bytes);
                         let ir = self.load_value(*index, &slots, 11, saved_bytes);
-                        if let Some(&loc) = slice_len_loc.get(slice) {
-                            self.emit_move(Location::Reg(9), loc, saved_bytes);
+                        let length = if let Some(&loc) = slice_len_loc.get(slice) {
+                            self.load_location(loc, 9, saved_bytes)
                         } else {
-                            self.emit_ldr_offset(9, sr, 8); // len
-                        }
-                        self.emit_cmp(ir, 9);
+                            self.emit_ldr_offset(9, sr, 8);
+                            9
+                        };
+                        self.emit_cmp(ir, length);
                         let ok = self.words.len();
                         self.emit(0x5400_0003, "b.lo .in_bounds"); // patched below
-                        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, ir, Some(9));
+                        publish(self);
+                        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, ir, Some(length));
                         let ok_target = self.words.len();
                         let d = (ok_target as i64 - ok as i64) as u32;
                         self.words[ok] = 0x5400_0003 | ((d & 0x7FFFF) << 5);
@@ -1532,6 +1638,7 @@ impl Aarch64Codegen {
                         {
                             let ok_nn = self.words.len();
                             self.emit(0xB500_0000 | (dst as u32), "cbnz dst, .non_null");
+                            publish(self);
                             self.emit_trap_call(NativeTrapCode::NullReference, dst, None);
                             let ok_nn_target = self.words.len();
                             let d_nn = (ok_nn_target as i64 - ok_nn as i64) as u32;
@@ -1543,15 +1650,17 @@ impl Aarch64Codegen {
                         let sr = self.load_value(*slice, &slots, 10, saved_bytes);
                         let ir = self.load_value(*index, &slots, 11, saved_bytes);
                         let vr = self.load_value(*value, &slots, 16, saved_bytes);
-                        if let Some(&loc) = slice_len_loc.get(slice) {
-                            self.emit_move(Location::Reg(9), loc, saved_bytes);
+                        let length = if let Some(&loc) = slice_len_loc.get(slice) {
+                            self.load_location(loc, 9, saved_bytes)
                         } else {
                             self.emit_ldr_offset(9, sr, 8);
-                        }
-                        self.emit_cmp(ir, 9);
+                            9
+                        };
+                        self.emit_cmp(ir, length);
                         let ok = self.words.len();
                         self.emit(0x5400_0003, "b.lo .in_bounds");
-                        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, ir, Some(9));
+                        publish(self);
+                        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, ir, Some(length));
                         let ok_target = self.words.len();
                         let d = (ok_target as i64 - ok as i64) as u32;
                         self.words[ok] = 0x5400_0003 | ((d & 0x7FFFF) << 5);
@@ -1566,17 +1675,12 @@ impl Aarch64Codegen {
                             }
                         }
                         self.emit_store_element(9, ir, vr, elem_stride);
-                        if self.has_runtime
-                            && val_types.get(value).is_some_and(|t| {
-                                type_is_gc_heap_ref(t)
-                                    || matches!(t, Type::Slice(_) | Type::ReadSlice(_) | Type::FrozenBuffer(_) | Type::BigInt)
-                            })
+                        if self.has_runtime && val_types[value] != Type::Unit
+                            && (type_is_gc_heap_ref(elem_ty)
+                                || (!self.hosted_runtime && matches!(elem_ty, Type::FrozenBuffer(_) | Type::BigInt)))
                         {
-                            self.emit_runtime_pair(sr, 1, vr);
-                            if matches!(val_types.get(slice), Some(Type::Slice(_) | Type::ReadSlice(_))) {
-                                self.emit_ldr_offset(0, 0, 24);
-                            }
-                            self.emit_runtime_call(RuntimeHelper::WriteBarrier);
+                            let through_slice = matches!(val_types.get(slice), Some(Type::Slice(_) | Type::ReadSlice(_)));
+                            self.emit_write_barrier(sr, vr, through_slice, Some(ir), ra.allocation_window.then_some(window));
                         }
                         self.emit_mov_imm64(dst, 0);
                     }
@@ -1595,6 +1699,7 @@ impl Aarch64Codegen {
                         {
                             let ok_nn = self.words.len();
                             self.emit(0xB500_0000 | (dst as u32), "cbnz dst, .non_null");
+                            publish(self);
                             self.emit_trap_call(NativeTrapCode::NullReference, dst, None);
                             let ok_nn_target = self.words.len();
                             let d_nn = (ok_nn_target as i64 - ok_nn as i64) as u32;
@@ -1613,7 +1718,64 @@ impl Aarch64Codegen {
                         let vr = self.load_value(*value, &slots, 16, saved_bytes);
                         self.emit_store_element(br, ir, vr, *elem_stride);
                     }
+                    InstOp::Intrinsic { op, .. } if strings.inline.contains_key(&inst.result) => {
+                        match strings.inline[&inst.result] {
+                            crate::runtime_abi::LiteralOp::Constant(n) => self.emit_mov_imm64(dst, n),
+                            crate::runtime_abi::LiteralOp::Compare(input, bytes) => {
+                                let src = self.load_value(input, &slots, 10, saved_bytes);
+                                self.emit_mov_rr(10, src);
+                                self.emit_literal_test(*op, bytes, dst, false);
+                            }
+                            crate::runtime_abi::LiteralOp::Window { source, lo, hi, consumer } => {
+                                use crate::runtime_abi::WindowConsumer;
+                                let src = self.load_value(source, &slots, 10, saved_bytes);
+                                let start = self.load_value(lo, &slots, 11, saved_bytes);
+                                let end = self.load_value(hi, &slots, 16, saved_bytes);
+                                self.emit_text_window(src, start, end, &mut publish);
+                                match consumer {
+                                    WindowConsumer::ByteLen => self.emit_mov_rr(dst, 9),
+                                    WindowConsumer::ByteAt(index) => {
+                                        let idx = self.load_value(index, &slots, 11, saved_bytes);
+                                        self.emit_cmp(idx, 9);
+                                        let ok = self.emit_neon_bcond(3);
+                                        publish(self);
+                                        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, idx, Some(9));
+                                        self.patch_neon_bcond(ok, self.words.len());
+                                        self.emit_load_element(dst, 10, idx, 1, &inst.ty);
+                                    }
+                                    WindowConsumer::Compare(bytes) => self.emit_literal_test(*op, bytes, dst, true),
+                                }
+                            }
+                        }
+                    }
+                    InstOp::Intrinsic { op: op @ (Intrinsic::ReduceOrdered | Intrinsic::ReduceFast), args } => {
+                        let sum = crate::runtime_abi::Reduction::new(*op, &inst.ty, args, folded.get(&inst.result));
+                        let src = self.load_value(sum.source, &slots, 10, saved_bytes);
+                        if let Some(&len) = slice_len_loc.get(&sum.source) {
+                            let len = self.load_location(len, 9, saved_bytes);
+                            self.emit_mov_rr(9, len);
+                            self.emit_mov_rr(10, src);
+                        } else {
+                            self.emit_ldr_offset(9, src, 8);
+                            if matches!(val_types[&sum.source], Type::Slice(_) | Type::ReadSlice(_) | Type::FrozenBuffer(_)) {
+                                self.emit_ldr_offset(10, src, 16);
+                            } else {
+                                self.emit_add_imm(10, src, 16);
+                            }
+                            if let Some([lo, hi]) = sum.bounds {
+                                let start = self.load_value(lo, &slots, 11, saved_bytes);
+                                let end = self.load_value(hi, &slots, 16, saved_bytes);
+                                self.emit_window_check(start, end, &mut publish);
+                                self.emit_xrr(0xcb00_0000, "sub", 9, end, start);
+                                self.emit(0x8b00_014a | (u32::from(start) << 16) | (u32::from(sum.log) << 10),
+                                    format_args!("add x10, x10, x{start}, lsl #{}", sum.log));
+                            }
+                        }
+                        let seed = sum.seed.map_or(31, |v| self.load_value(v, &slots, 11, saved_bytes));
+                        self.emit_reduction(&sum, &inst.ty, dst, seed);
+                    }
                     InstOp::Intrinsic { op: Intrinsic::Eval, args } if self.has_runtime && args.len() == 2 => {
+                        publish(self);
                         let expr_r = self.load_value(args[0], &slots, 10, saved_bytes);
                         let env_r = self.load_value(args[1], &slots, 11, saved_bytes);
                         self.emit_runtime_pair(expr_r, 1, env_r);
@@ -1632,11 +1794,21 @@ impl Aarch64Codegen {
                         self.emit_mov_rr(dst, sr);
                     }
                     InstOp::Intrinsic { op, args } => {
-                        if let Some(lowering) = ScalarOp::select(*op, args.iter().map(|v| &val_types[v]), &inst.ty) {
+                        if let Some((w, left, count)) = immediate_shift(*op, args, &inst.ty) {
+                            let src = self.load_value(args[0], &slots, 10, saved_bytes);
+                            let (rotate, top) = if left {
+                                (count.wrapping_neg() & 63, w.bits() - count - 1)
+                            } else {
+                                (count, w.bits() - 1)
+                            };
+                            self.emit_bitfield(dst, src, w, rotate, top);
+                        } else if !checked_text(inst.result, *op)
+                            && let Some(lowering) = ScalarOp::select(*op, args.iter().map(|v| &val_types[v]), &inst.ty)
+                        {
                             let [a, b, c] = [0, 1, 2].map(|i| {
                                 args.get(i).map_or(31, |v| self.load_value(*v, &slots, [10, 11, 16][i], saved_bytes))
                             });
-                            self.emit_scalar(lowering, dst, a, b, c);
+                            self.emit_scalar(lowering, dst, a, b, c, &mut publish);
                         } else if self.has_runtime
                             && matches!(
                                 *op,
@@ -1647,6 +1819,7 @@ impl Aarch64Codegen {
                             )
                         {
                             // Hardware NEON 2D SIMD for 4-lane U64/F64 vectors (including mandatory FMLA).
+                            publish(self);
                             let extra = intrinsic_extra_info(Intrinsic::BufNewZeroed, &inst.ty, &[], &val_types);
                             let site = if self.alloc_profiling { u64::from(inst.origin.0) } else { 0 };
                             let op_and_site = (Intrinsic::BufNewZeroed as u32 as u64) | (site << 32);
@@ -1696,27 +1869,48 @@ impl Aarch64Codegen {
                             }
                             self.emit_mov_rr(dst, 0);
                         } else if self.has_runtime {
-                            if *op == Intrinsic::SliceSub {
+                            let plan = folded.get(&inst.result);
+                            let op = plan.map_or(op, |p| &p.op);
+                            let args = plan.map_or(args, |p| &p.args);
+                            let seal = (*op == Intrinsic::StrFromBytes && terminal_buffers.contains(&inst.result)).then(|| {
+                                let input = self.load_value(args[0], &slots, 10, saved_bytes);
+                                self.emit_mov_rr(10, input);
+                                self.emit_ascii_seal(dst)
+                            });
+                            let decimal = (self.hosted_runtime && matches!(op, Intrinsic::StrParseI64 | Intrinsic::StrParseF64)
+                                && !strings.pooled.contains_key(&args[0])).then(|| {
+                                self.emit_short_decimal(args, *op == Intrinsic::StrParseF64, dst, &operands)
+                            });
+                            let packed = crate::runtime_abi::PackedEquality::select(self.hosted_runtime && plan.is_none(), *op, args, &val_types);
+                            let identical = (packed.as_ref().is_some_and(|p| !p.float)
+                                || self.hosted_runtime && plan.is_none() && *op == Intrinsic::StrEq
+                                    && !args.iter().any(|v| strings.pooled.contains_key(v))).then(|| {
+                                let a = self.load_value(args[0], &slots, 10, saved_bytes);
+                                let b = self.load_value(args[1], &slots, 11, saved_bytes);
+                                self.emit_cmp(a, b);
+                                self.emit(0x5400_0061, "b.ne .compare_bytes");
+                                self.emit_mov_imm64(dst, 1);
+                                let at = self.words.len();
+                                self.emit(0x1400_0000, "b .equal");
+                                at
+                            });
+                            publish(self);
+                            if *op == Intrinsic::SliceSub && !self.hosted_runtime {
                                 let sr = self.load_value(args[0], &slots, 10, saved_bytes);
                                 self.emit_ldr_offset(9, sr, 8); // len
                                 let start_r = self.load_value(args[1], &slots, 11, saved_bytes);
                                 let end_r = self.load_value(args[2], &slots, 16, saved_bytes);
-                                self.emit_cmp(start_r, end_r);
-                                let rev = self.words.len();
-                                self.emit(0x5400_0008, "b.hi .oob");
-                                self.emit_cmp(end_r, 9);
-                                let valid = self.words.len();
-                                self.emit(0x5400_0009, "b.ls .ok");
-                                let oob_w = self.words.len();
-                                let d1 = (oob_w as i64 - rev as i64) as u32;
-                                self.words[rev] = 0x5400_0008 | ((d1 & 0x7FFFF) << 5);
-                                self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, end_r, Some(9));
-                                let ok_w = self.words.len();
-                                let d2 = (ok_w as i64 - valid as i64) as u32;
-                                self.words[valid] = 0x5400_0009 | ((d2 & 0x7FFFF) << 5);
+                                self.emit_window_check(start_r, end_r, &mut publish);
                             }
+                            let mut literal_tags = 0;
                             for (i, &av) in args.iter().enumerate() {
-                                let vr = self.load_value(av, &slots, 10, saved_bytes);
+                                let vr = if let Some(&index) = strings.pooled.get(&av) {
+                                    literal_tags |= crate::runtime_abi::POOL_STRING << (i * 8);
+                                    self.emit_mov_imm64(10, index);
+                                    10
+                                } else {
+                                    self.load_value(av, &slots, 10, saved_bytes)
+                                };
                                 self.emit_stack(false, vr, temp_base + (i as u32) * 8);
                             }
                             let site = if self.alloc_profiling { u64::from(inst.origin.0) } else { 0 };
@@ -1724,14 +1918,20 @@ impl Aarch64Codegen {
                             self.emit_mov_imm64(0, op_and_site);
                             self.emit_mov_imm64(1, args.len() as u64);
                             self.emit_add_sp_imm(2, temp_base);
-                            if *op == Intrinsic::StructuralEq && !args.is_empty() {
+                            if let Some(layout) = packed {
+                                self.emit_mov_imm64(3, layout.encode());
+                            } else if *op == Intrinsic::StructuralEq && plan.is_none() && !args.is_empty() {
                                 let _ = self.emit_type_tag(&val_types[&args[0]], 3, type_tags);
                             } else {
-                                let extra = intrinsic_extra_info(*op, &inst.ty, args, &val_types);
+                                let mut extra = literal_tags | plan.map_or_else(|| intrinsic_extra_info(*op, &inst.ty, args, &val_types), |p| p.extra);
+                                if seal.is_some() {
+                                    extra |= crate::runtime_abi::TAKE_BYTE_BUFFER;
+                                }
                                 self.emit_mov_imm64(3, extra);
                             }
                             self.emit_runtime_call(RuntimeHelper::Intrinsic);
                             self.emit_mov_rr(dst, 0);
+                            if let Some(done) = seal.or(identical).or(decimal) { self.patch_block_branch(done, self.words.len())?; }
                         } else if static_executable {
                             return Err(format!("unsupported AArch64 intrinsic {op:?} in `{}`", func.name));
                         }
@@ -1807,6 +2007,13 @@ impl Aarch64Codegen {
                     _ => {}
                 }
                 self.store_result(loc, dst, saved_bytes);
+                if let Some((end, done)) = reservation {
+                    cold_moves(self, true);
+                    if end == iidx + 1 {
+                        self.patch_block_branch(done, self.words.len())?;
+                        reservation = None;
+                    }
+                }
                 if let Some(locations) = &mut self.locations {
                     let end = self.words.len() * 4;
                     locations.record(start, end, inst.origin);
@@ -1844,6 +2051,24 @@ impl Aarch64Codegen {
                 }
                 Terminator::Jump { target, args } => {
                     self.emit_edge_moves(args, &func.block(*target).params, &slots, saved_bytes, &mut pending);
+                    for idiom in &func.vector_idioms {
+                        if let LoopVectorIdiom::BufferTransfer { preheader, header, exit, plan } = idiom
+                            && self.has_runtime && *preheader == bid && header == target
+                        {
+                            let fallback = self.emit_neon_buffer_transfer(plan, &slots, saved_bytes);
+                            self.emit_block_branch(*exit, &mut bb_patches);
+                            for branch in fallback.into_iter().flatten() { self.patch_neon_bcond(branch, self.words.len()); }
+                            break;
+                        }
+                        if let LoopVectorIdiom::ByteMap { preheader, header, exit, map } = idiom
+                            && self.has_runtime && *preheader == bid && header == target
+                        {
+                            let fallback = self.emit_neon_byte_map(map, &slots, saved_bytes);
+                            self.emit_block_branch(*exit, &mut bb_patches);
+                            for branch in fallback { self.patch_neon_bcond(branch, self.words.len()); }
+                            break;
+                        }
+                    }
                     if next_bb != Some(*target) {
                         self.emit_block_branch(*target, &mut bb_patches);
                     }
@@ -1855,22 +2080,9 @@ impl Aarch64Codegen {
                     then_args,
                     else_args,
                 } => {
-                    if let Some(&(fp, ccode, cname, lhs, rhs)) = fused_cmps.get(cond) {
-                        if let Some(w) = fp {
-                            let lr = self.load_value(lhs, &slots, 10, saved_bytes);
-                            let rr = self.load_value(rhs, &slots, 11, saved_bytes);
-                            let (fmt, fp_name, _) = fp_format(w);
-                            self.emit_fp_mov(w, true, lr, 0);
-                            self.emit_fp_mov(w, true, rr, 1);
-                            self.emit(0x1E21_2000 | fmt, format_args!("fcmp {fp_name}0, {fp_name}1"));
-                        } else if folded_consts.contains(&rhs) {
-                            let lr = self.load_value(lhs, &slots, 10, saved_bytes);
-                            self.emit_cmp_imm(lr, small_consts[&rhs], false);
-                        } else {
-                            let lr = self.load_value(lhs, &slots, 10, saved_bytes);
-                            let rr = self.load_value(rhs, &slots, 11, saved_bytes);
-                            self.emit_cmp(lr, rr);
-                        }
+                    if let Some(cmp) = fused_cmps.get(cond) {
+                        emit_fused_cmp(self, cmp, &[]);
+                        let (ccode, cname) = (cmp.code, cmp.name);
                         let inv = ccode ^ 1;
                         if next_bb == Some(*else_bb) && else_args.is_empty() && then_args.is_empty() {
                             self.emit_block_bcond(ccode, cname, *then_bb, &mut bb_patches);
@@ -2046,19 +2258,31 @@ impl Aarch64Codegen {
                 }
             }
             for (adr_widx, id) in shadow_patches {
-                let target_byte = base_byte + id * bytes_per_mask;
-                let delta = target_byte as i64 - (adr_widx * 4) as i64;
-                if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                    return Err(format!("AArch64 shadow bitmap ADR out of range in `{}`", func.name));
-                }
-                let d = delta as u32;
-                self.words[adr_widx] = 0x1000_0009 | ((d & 0x3) << 29) | (((d >> 2) & 0x7FFFF) << 5);
+                self.patch_local_adr(adr_widx, base_byte + id * bytes_per_mask, func)?;
             }
+        }
+        if !tables.data.is_empty() {
+            self.words.resize(self.words.len().next_multiple_of(16), 0xd503_201f);
+            let base = self.words.len() * 4;
+            for table in tables.data {
+                self.words.extend(table.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes));
+            }
+            for (patch, id) in table_patches { self.patch_local_adr(patch, base + id * 256, func)?; }
         }
         Ok(())
     }
 
-    fn emit_scalar(&mut self, op: ScalarOp, dst: u8, a: u8, b: u8, c: u8) {
+    fn patch_local_adr(&mut self, at: usize, target: usize, func: &SsaFunction) -> Result<(), String> {
+        let delta = target as i64 - (at * 4) as i64;
+        if !(-(1 << 20)..(1 << 20)).contains(&delta) {
+            return Err(format!("AArch64 literal ADR out of range in `{}`", func.name));
+        }
+        let d = delta as u32;
+        self.words[at] |= ((d & 3) << 29) | (((d >> 2) & 0x7ffff) << 5);
+        Ok(())
+    }
+
+    fn emit_scalar(&mut self, op: ScalarOp, dst: u8, a: u8, b: u8, c: u8, publish: &mut impl FnMut(&mut Self)) {
         match op {
             ScalarOp::IntAlu(word, name, normalize) => {
                 if b == 31 {
@@ -2072,13 +2296,14 @@ impl Aarch64Codegen {
                     self.emit_extend(dst, dst, w);
                 }
             }
-            ScalarOp::IntDiv(w, rem) => self.emit_div(w, rem, dst, a, b),
+            ScalarOp::IntDiv(w, rem) => self.emit_div(w, rem, dst, a, b, publish),
             ScalarOp::Shift(w, left) => {
                 // A64 variable shifts reduce modulo the *register* width; Flisp traps
                 // instead when the U32 count is outside the *value* width.
                 self.emit_cmp_imm(b, w.bits(), false);
                 let ok_branch = self.words.len();
                 self.emit(0x5400_0003, "b.lo .shift_ok");
+                publish(self);
                 self.emit_trap_call(NativeTrapCode::ShiftOutOfRange, b, None);
                 let ok_target = self.words.len();
                 self.words[ok_branch] = 0x5400_0003 | ((((ok_target - ok_branch) as u32) & 0x7FFFF) << 5);
@@ -2106,10 +2331,7 @@ impl Aarch64Codegen {
             }
             ScalarOp::Compare(fp, cond, name) => {
                 if let Some(w) = fp {
-                    let (fmt, fp, _) = fp_format(w);
-                    self.emit_fp_mov(w, true, a, 0);
-                    self.emit_fp_mov(w, true, b, 1);
-                    self.emit(0x1E21_2000 | fmt, format_args!("fcmp {fp}0, {fp}1"));
+                    self.emit_fcmp(w, a, Some(b));
                 } else {
                     self.emit_cmp(a, b);
                 }
@@ -2365,6 +2587,7 @@ impl Aarch64Codegen {
                 let bad_w = self.words.len();
                 let d1 = (bad_w as i64 - too_big as i64) as u32;
                 self.words[too_big] = 0x5400_0008 | ((d1 & 0x7FFFF) << 5);
+                publish(self);
                 self.emit_trap_call(NativeTrapCode::InvalidUnicodeScalar, dst, None);
                 let ok_w = self.words.len();
                 let d2 = (ok_w as i64 - ok_char as i64) as u32;
@@ -2378,6 +2601,7 @@ impl Aarch64Codegen {
                 self.emit_cmp(b, 9);
                 let ok_j = self.words.len();
                 self.emit(0x5400_0003, "b.lo .str_byte_ok");
+                publish(self);
                 self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, b, Some(9));
                 let ok_w = self.words.len();
                 let d = (ok_w as i64 - ok_j as i64) as u32;
@@ -2400,11 +2624,90 @@ impl Aarch64Codegen {
         if bits == 64 {
             self.emit_mov_rr(dst, src);
         } else {
-            let (word, name) = if width.is_signed() { (0x9340_0000, "sbfm") } else { (0xD340_0000, "ubfm") };
-            let top = bits - 1;
-            self.emit(word | (top << 10) | (u32::from(src) << 5) | u32::from(dst),
-                format_args!("{name} x{dst}, x{src}, #0, #{top}"));
+            self.emit_bitfield(dst, src, width, 0, bits - 1);
         }
+    }
+
+    fn emit_bitfield(&mut self, dst: u8, src: u8, width: IntWidth, rotate: u32, top: u32) {
+        let (word, name) = if width.is_signed() { (0x9340_0000, "sbfm") } else { (0xD340_0000, "ubfm") };
+        self.emit(word | (rotate << 16) | (top << 10) | (u32::from(src) << 5) | u32::from(dst),
+            format_args!("{name} x{dst}, x{src}, #{rotate}, #{top}"));
+    }
+
+    fn emit_text_window(&mut self, src: u8, start: u8, end: u8, publish: &mut impl FnMut(&mut Self)) {
+        let boundary = |cg: &mut Self, reg| {
+            cg.emit_load_element(17, 10, reg, 1, &Type::Int(IntWidth::I8));
+            cg.emit_cmp_imm(17, 64, true);
+        };
+        self.emit_ldr_offset(9, src, 8);
+        self.emit_add_imm(10, src, 16);
+        self.emit_cmp(start, end);
+        let reversed = self.emit_neon_bcond(8);
+        self.emit_cmp(end, 9);
+        let past = self.emit_neon_bcond(8);
+        let at_end = self.emit_neon_bcond(0);
+        boundary(self, end);
+        let split = self.emit_neon_bcond(11);
+        self.patch_neon_bcond(at_end, self.words.len());
+        self.emit_cmp(start, end);
+        let empty = self.emit_neon_bcond(0);
+        boundary(self, start);
+        let valid = self.emit_neon_bcond(10);
+        for failure in [reversed, past, split] { self.patch_neon_bcond(failure, self.words.len()); }
+        publish(self);
+        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, end, Some(9));
+        self.patch_neon_bcond(empty, self.words.len());
+        self.patch_neon_bcond(valid, self.words.len());
+        self.emit_xrr(0xcb00_0000, "sub", 9, end, start);
+        self.emit_xrr(0x8b00_0000, "add", 10, 10, start);
+    }
+
+    fn emit_literal_test(&mut self, op: Intrinsic, bytes: &[u8], dst: u8, window: bool) {
+        let equal = matches!(op, Intrinsic::StrEq | Intrinsic::StructuralEq);
+        let nonnull = (equal && !window).then(|| {
+            self.emit_cmp_imm(10, 1, false);
+            self.emit_neon_bcond(3)
+        });
+        if !window { self.emit_ldr_offset(9, 10, 8); }
+        if matches!(op, Intrinsic::StrIndexOf | Intrinsic::StrContains) {
+            let contains = op == Intrinsic::StrContains;
+            if bytes.is_empty() {
+                self.emit_mov_imm64(dst, u64::from(contains));
+            } else {
+                if window { self.emit_mov_rr(8, 10); } else { self.emit_add_imm(8, 10, 16); }
+                let needle = u16::from_le_bytes([bytes[0], bytes.get(1).copied().unwrap_or(0)]);
+                self.emit_mov_imm64(10, u64::from(needle));
+                self.emit_neon_byte_find(dst, bytes.len() == 2, contains, Some(if contains { 0 } else { -1 }));
+            }
+            return;
+        }
+        self.emit_cmp_imm(9, bytes.len() as u32, false);
+        if !bytes.is_empty() {
+            let guard = self.emit_neon_bcond(if equal { 1 } else { 3 });
+            let base = if op == Intrinsic::StrEndsWith {
+                self.emit(0x8B09_014A, "add x10, x10, x9");
+                16 - bytes.len() as i32
+            } else { 16 };
+            for (off, word) in crate::runtime_abi::literal_words(bytes) {
+                let disp = (base + off - if window { 16 } else { 0 }) as u32 & 0x1ff;
+                let width = word.len().ilog2();
+                self.emit(0x3840_0149 | (width << 30) | (disp << 12),
+                    format_args!("ldur {} bytes, [x10, #{disp}]", word.len()));
+                let mut value = [0; 8];
+                value[..word.len()].copy_from_slice(word);
+                let imm = u64::from_le_bytes(value);
+                if off == 0 && imm < 4096 {
+                    self.emit_cmp_imm(9, imm as u32, false);
+                } else {
+                    self.emit_mov_imm64(11, imm);
+                    if off == 0 { self.emit_cmp(9, 11); }
+                    else { self.emit(0xFA4B_0120, "ccmp x9, x11, #0, eq"); }
+                }
+            }
+            self.patch_neon_bcond(guard, self.words.len());
+        }
+        if let Some(at) = nonnull { self.patch_neon_bcond(at, self.words.len()); }
+        self.emit(0x9A9F_17E0 | u32::from(dst), format_args!("cset x{dst}, eq"));
     }
 
     fn emit_cmp(&mut self, a: u8, b: u8) {
@@ -2414,17 +2717,30 @@ impl Aarch64Codegen {
 
     fn emit_cmp_imm(&mut self, src: u8, imm: u32, negative: bool) {
         let (word, name) = if negative { (0xB100_001F, "cmn") } else { (0xF100_001F, "cmp") };
-        self.emit(word | (imm << 10) | (u32::from(src) << 5), format_args!("{name} x{src}, #{imm}"));
+        let field = if imm < 4096 { imm } else { (1 << 12) | (imm >> 12) };
+        self.emit(word | (field << 10) | (u32::from(src) << 5), format_args!("{name} x{src}, #{imm}"));
+    }
+
+    fn emit_fcmp(&mut self, w: FloatWidth, a: u8, b: Option<u8>) {
+        let (fmt, fp, _) = fp_format(w);
+        self.emit_fp_mov(w, true, a, 0);
+        if let Some(b) = b {
+            self.emit_fp_mov(w, true, b, 1);
+            self.emit(0x1E21_2000 | fmt, format_args!("fcmp {fp}0, {fp}1"));
+        } else {
+            self.emit(0x1E20_2008 | fmt, format_args!("fcmp {fp}0, #0.0"));
+        }
     }
 
     fn emit_trap(&mut self) {
         self.emit(0xD420_0000, "brk #0");
     }
 
-    fn emit_div(&mut self, w: IntWidth, rem: bool, dst: u8, a: u8, b: u8) {
+    fn emit_div(&mut self, w: IntWidth, rem: bool, dst: u8, a: u8, b: u8, publish: &mut impl FnMut(&mut Self)) {
         // Hardware division returns zero for a zero divisor and does not trap on MIN/-1.
         let nz_branch = self.words.len();
         self.emit(0xB500_0000 | u32::from(b), format_args!("cbnz x{b}, .div_nz"));
+        publish(self);
         self.emit_trap_call(NativeTrapCode::DivByZero, 0, None);
         let nz_target = self.words.len();
         self.words[nz_branch] =
@@ -2442,6 +2758,7 @@ impl Aarch64Codegen {
             self.emit_cmp(a, 9);
             let not_min = self.words.len();
             self.emit(0x5400_0001, "b.ne .div_ok");
+            publish(self);
             self.emit_trap_call(NativeTrapCode::SignedOverflow, 0, None);
             let ok_target = self.words.len();
             self.words[not_neg1] = 0x5400_0001 | ((((ok_target - not_neg1) as u32) & 0x7FFFF) << 5);
@@ -2536,8 +2853,8 @@ impl Aarch64Codegen {
         patches: &mut Vec<(usize, usize)>,
     ) {
         patches.push((self.words.len(), id));
-        self.emit(0x1000_0009, format_args!("adr x9, .shadow_map_{id}"));
-        self.emit_stack(false, 9, shadow_base + std::mem::offset_of!(GcShadowFrame, live) as u32);
+        self.emit(0x1000_0011, format_args!("adr x17, .shadow_map_{id}"));
+        self.emit_stack(false, 17, shadow_base + std::mem::offset_of!(GcShadowFrame, live) as u32);
         let base = shadow_base + std::mem::size_of::<GcShadowFrame>() as u32;
         let mut live_slots = Vec::new();
         for (i, &word) in mask.iter().enumerate() {
@@ -2760,11 +3077,20 @@ impl Aarch64Codegen {
         }
     }
 
+    fn emit_gpr_pair(&mut self, load: bool, base: u8, off: u32, first: u8, second: u8) {
+        debug_assert!(off <= 504 && off.is_multiple_of(8));
+        let (name, opcode) = if load { ("ldp", 0xa940_0000) } else { ("stp", 0xa900_0000) };
+        let word = opcode | (off / 8 << 15) | (u32::from(second) << 10) | (u32::from(base) << 5) | u32::from(first);
+        if base == 31 {
+            self.emit(word, format_args!("{name} x{first}, x{second}, [sp, #{off}]"));
+        } else {
+            self.emit(word, format_args!("{name} x{first}, x{second}, [x{base}, #{off}]"));
+        }
+    }
+
     fn emit_saved_pair(&mut self, load: bool, off: u32, first: u8, second: Option<u8>) {
         if let Some(second) = second {
-            let (name, opcode) = if load { ("ldp", 0xA940_03E0) } else { ("stp", 0xA900_03E0) };
-            let word = opcode | (off / 8 << 15) | (u32::from(second) << 10) | u32::from(first);
-            self.emit(word, format_args!("{name} x{first}, x{second}, [sp, #{off}]"));
+            self.emit_gpr_pair(load, 31, off, first, second);
         } else {
             self.emit_stack(load, first, off);
         }
@@ -2927,6 +3253,311 @@ impl Aarch64Codegen {
         }
     }
 
+    fn emit_short_decimal(&mut self, args: &[ValueId], float: bool, dst: u8, operands: &A64Operands<'_>) -> usize {
+        let load = |cg: &mut Self, v, reg| {
+            let src = cg.load_value(v, operands.slots, reg, operands.frame.saved_bytes());
+            cg.emit_mov_rr(reg, src);
+        };
+        load(self, args[0], 10);
+        self.emit_ldr_offset(9, 10, 8);
+        let bounds = if let [_, lo, hi] = args {
+            load(self, *lo, 11);
+            load(self, *hi, 16);
+            self.emit_cmp(16, 9);
+            let past = self.emit_neon_bcond(8);
+            self.emit_cmp(11, 16);
+            Some([past, self.emit_neon_bcond(2)])
+        } else {
+            self.emit_mov_imm64(11, 0);
+            self.emit_mov_rr(16, 9);
+            None
+        };
+        self.emit_xrr(0xcb00_0000, "sub", 11, 11, 16);
+        self.emit_add_imm(11, 11, 9);
+        self.emit_cmp_imm(11, 8, false);
+        let length = self.emit_neon_bcond(8);
+        self.emit_add_imm(10, 10, 8);
+        self.emit_xrr(0x8b00_0000, "add", 10, 10, 16);
+        self.emit(0xfd40_0140, "ldr d0, [x10]");
+        self.emit(0xd100_056b, "sub x11, x11, #1");
+        self.emit(0x386b_6949, "ldrb w9, [x10, x11]");
+        self.emit(0x5100_ad29, "sub w9, w9, #43");
+        self.emit(0x721e_793f, "tst w9, #0xfffffffd");
+        self.emit(0x9a8b_156b, "cinc x11, x11, eq");
+        self.emit_mov_rr(16, 9);
+        self.emit_cmp_imm(11, 7, false);
+        let digits = self.emit_neon_bcond(8);
+        self.emit(0xd37d_f16b, "lsl x11, x11, #3");
+        self.emit(0x9280_0011, "mov x17, #-1");
+        self.emit(0x9acb_2231, "lsl x17, x17, x11");
+        self.emit_fp_mov(FloatWidth::F64, true, 17, 2);
+        self.emit(0x0f01_e601, "movi v1.8b, #48");
+        self.emit(0x2e21_8400, "sub v0.8b, v0.8b, v1.8b");
+        self.emit(0x0e22_1c00, "and v0.8b, v0.8b, v2.8b");
+        self.emit(0x2e30_a801, "umaxv b1, v0.8b");
+        self.emit(0x0e01_3c29, "umov w9, v1.b[0]");
+        self.emit_cmp_imm(9, 9, false);
+        let invalid = self.emit_neon_bcond(8);
+        self.emit(0x0f00_8541, "movi v1.4h, #10");
+        self.emit(0x0f00_b421, "orr v1.4h, #1, lsl #8");
+        self.emit(0x0e21_9c00, "mul v0.8b, v0.8b, v1.8b");
+        self.emit(0x2e20_2800, "uaddlp v0.4h, v0.8b");
+        self.emit(0x0f03_0481, "movi v1.2s, #100");
+        self.emit(0x0f00_5421, "orr v1.2s, #1, lsl #16");
+        self.emit(0x0e61_9c00, "mul v0.4h, v0.4h, v1.4h");
+        self.emit(0x2e60_2800, "uaddlp v0.2s, v0.4h");
+        self.emit(0x0e04_3c09, "umov w9, v0.s[0]");
+        self.emit(0x0e0c_3c0a, "umov w10, v0.s[1]");
+        self.emit_mov_imm64(17, 10_000);
+        self.emit(0x1b11_2929, "madd w9, w9, w17, w10");
+        self.emit_cmp_imm(16, u32::from(b'-' - b'+'), false);
+        if float {
+            self.emit(0x1e63_0120, "ucvtf d0, w9");
+            self.emit(0x1e61_4001, "fneg d1, d0");
+            self.emit(0x1e60_0c20, "fcsel d0, d1, d0, eq");
+            self.emit_fp_mov(FloatWidth::F64, false, dst, 0);
+        } else {
+            self.emit(0xda89_1529, "cneg x9, x9, eq");
+            self.emit_mov_rr(dst, 9);
+        }
+        let done = self.words.len();
+        self.emit(0x1400_0000, "b .parsed");
+        for at in bounds.into_iter().flatten().chain([length, digits, invalid]) {
+            self.patch_neon_bcond(at, self.words.len());
+        }
+        done
+    }
+
+    fn emit_ascii_seal(&mut self, dst: u8) -> usize {
+        self.emit_ldr_offset(9, 10, 8);
+        self.emit_cmp_imm(9, 32, false);
+        let other_length = self.emit_neon_bcond(8);
+        self.emit_cmp_imm(9, 8, false);
+        let short = self.emit_neon_bcond(3);
+        self.emit(0x3ce9_6940, "ldr q0, [x10, x9]");
+        self.emit_cmp_imm(9, 16, false);
+        let single = self.emit_neon_bcond(9);
+        self.emit_neon_ldr_q(1, 10, 16);
+        self.emit(0x4ea1_1c00, "orr v0.16b, v0.16b, v1.16b");
+        let pair = self.words.len();
+        self.emit(0x1400_0000, "b .ascii_mask");
+        self.patch_neon_bcond(short, self.words.len());
+        self.emit_add_imm(11, 10, 8);
+        self.emit(0xfc69_6960, "ldr d0, [x11, x9]");
+        self.words[pair] |= (self.words.len() - pair) as u32;
+        self.patch_neon_bcond(single, self.words.len());
+        self.emit(0x6e30_a800, "umaxv b0, v0.16b");
+        self.emit(0x0e01_3c09, "umov w9, v0.b[0]");
+        self.emit(0x7219_013f, "tst w9, #0x80");
+        let unicode = self.emit_neon_bcond(1);
+        self.emit_mov_imm64(9, u64::from(flisp_gc::BuiltInDescs::STRING.0));
+        self.emit(0xb900_0549, "str w9, [x10, #4]");
+        self.emit_mov_rr(dst, 10);
+        let done = self.words.len();
+        self.emit(0x1400_0000, "b .sealed");
+        for branch in [other_length, unicode] { self.patch_neon_bcond(branch, self.words.len()); }
+        done
+    }
+
+    fn emit_buffer(
+        &mut self, plan: &BufferReservation, result: ValueId, window: u32, operands: &A64Operands<'_>,
+    ) -> usize {
+        use flisp_gc::nursery::AllocationWindow;
+        use std::mem::offset_of;
+        let saved = operands.frame.saved_bytes();
+        let length = self.load_value(plan.len, operands.slots, 17, saved);
+        let fixed = plan.fixed;
+        let mut large = None;
+        if let Some(size) = fixed {
+            self.emit_mov_imm64(11, u64::from(size));
+        } else {
+            self.emit_cmp_imm(length, BufferReservation::MAX_PAYLOAD >> plan.log, false);
+            large = Some(self.emit_neon_bcond(8));
+            let scaled = if plan.log == 0 { length } else {
+                self.emit_bitfield(11, length, IntWidth::U64, 64 - plan.log, 63 - plan.log);
+                11
+            };
+            if plan.log == 3 {
+                self.emit_add_imm(11, scaled, 16);
+            } else {
+                self.emit_add_imm(11, scaled, 23);
+                self.emit(0x927d_f16b, "and x11, x11, #-8");
+            }
+        }
+        self.emit_stack(true, 9, window);
+        self.emit_ldr_offset(16, 9, offset_of!(AllocationWindow, cutoff) as u32);
+        self.emit_cmp(11, 16);
+        let excluded = self.emit_neon_bcond(2);
+        let cursor = offset_of!(AllocationWindow, cursor) as u32;
+        self.emit_gpr_pair(true, 9, cursor, 10, 8);
+        self.emit_xrr(0x8b00_0000, "add", 16, 10, 11);
+        self.emit_cmp(16, 8);
+        let full = self.emit_neon_bcond(8);
+        self.emit_str_offset(16, 9, cursor);
+        if fixed != Some(16) {
+            let (fill, name) = if let Some(seed) = plan.seed {
+                let source = self.load_value(seed, operands.slots, 8, saved);
+                self.neon_dup(plan.log, 0, source);
+                (0x3c9f_0e00, "str q0, [x16, #-16]!")
+            } else {
+                (0xa9bf_7e1f, "stp xzr, xzr, [x16, #-16]!")
+            };
+            if let Some(size) = fixed.filter(|&n| n <= 80) {
+                for _ in 0..(size - 16).div_ceil(16) { self.emit(fill, name); }
+            } else {
+                self.emit_add_imm(8, 10, 16);
+                let top = self.words.len();
+                self.emit(fill, name);
+                self.emit_cmp(16, 8);
+                let again = self.emit_neon_bcond(8);
+                self.patch_neon_bcond(again, top);
+            }
+        }
+        let count = plan.counter as u32;
+        self.emit_gpr_pair(true, 9, count, 16, 8);
+        self.emit_add_imm(16, 16, 1);
+        self.emit_xrr(0x8b00_0000, "add", 8, 8, 11);
+        self.emit_gpr_pair(false, 9, count, 16, 8);
+        self.emit_mov_imm64(11, plan.header);
+        self.emit_gpr_pair(false, 10, 0, 11, length);
+        self.emit_move(operands.slots[&result], Location::Reg(10), saved);
+        let done = self.words.len();
+        self.emit(0x1400_0000, "b .reserved");
+        for patch in large.into_iter().chain([excluded, full]) {
+            self.patch_neon_bcond(patch, self.words.len());
+        }
+        done
+    }
+
+    fn emit_reservation(
+        &mut self, group: &crate::regalloc::Reservation<'_>, window: u32, operands: &A64Operands<'_>,
+    ) -> (usize, usize) {
+        use flisp_gc::nursery::AllocationWindow;
+        use std::mem::offset_of;
+        self.emit_stack(true, 9, window);
+        self.emit_ldr_offset(11, 9, offset_of!(AllocationWindow, cutoff) as u32);
+        self.emit_cmp_imm(11, group.largest, false);
+        let excluded = self.emit_neon_bcond(9);
+        let cursor = offset_of!(AllocationWindow, cursor) as u32;
+        self.emit_gpr_pair(true, 9, cursor, 10, 11);
+        self.emit_add_imm(8, 10, group.total);
+        self.emit_cmp(8, 11);
+        let full = self.emit_neon_bcond(8);
+        let mut samples = [0; crate::regalloc::MAX_GROUP];
+        let temps = [11u32, 16, 17];
+        for (i, &(offset, amount)) in group.samples().iter().enumerate() {
+            let r = temps[i];
+            self.emit(0x3940_0000 | ((offset as u32) << 10) | (9 << 5) | r,
+                format_args!("ldrb w{r}, [x9, #{offset}]"));
+            self.emit(0x7100_0000 | (u32::from(amount) << 10) | (r << 5) | r,
+                format_args!("subs w{r}, w{r}, #{amount}"));
+            samples[i] = self.emit_neon_bcond(9);
+        }
+        for (i, &(offset, _)) in group.samples().iter().enumerate() {
+            let r = temps[i];
+            self.emit(0x3900_0000 | ((offset as u32) << 10) | (9 << 5) | r,
+                format_args!("strb w{r}, [x9, #{offset}]"));
+        }
+        self.emit_str_offset(8, 9, cursor);
+        for (offset, count, bytes) in group.counters() {
+            self.emit_gpr_pair(true, 9, offset as u32, 11, 16);
+            self.emit_add_imm(11, 11, count);
+            self.emit_add_imm(16, 16, bytes);
+            self.emit_gpr_pair(false, 9, offset as u32, 11, 16);
+        }
+        let saved = operands.frame.saved_bytes();
+        let objects = group.objects(operands.types);
+        let count = objects.len();
+        let mut offset = 0;
+        for (result, header, tag, fields) in objects {
+            let start = offset;
+            self.emit_mov_imm64(11, header);
+            let mut first = Some(11);
+            if let Some(tag) = tag {
+                self.emit_mov_imm64(16, tag.into());
+                self.emit_gpr_pair(false, 10, offset, 11, 16);
+                first = None;
+                offset += 16;
+            }
+            for &field in fields {
+                if let Some(left) = first.take() {
+                    let right = self.load_value(field, operands.slots, 16, saved);
+                    self.emit_gpr_pair(false, 10, offset, left, right);
+                    offset += 16;
+                } else {
+                    first = Some(self.load_value(field, operands.slots, 11, saved));
+                }
+            }
+            if let Some(left) = first {
+                self.emit_str_offset(left, 10, offset);
+                offset += 8;
+            }
+            let loc = operands.slots[&result];
+            if start == 0 {
+                self.emit_move(loc, Location::Reg(10), saved);
+            } else {
+                let dst = Self::pair_reg(loc, 11);
+                self.emit_add_imm(dst, 10, start);
+                self.store_result(loc, dst, saved);
+            }
+        }
+        debug_assert_eq!(offset, group.total);
+        let done = self.words.len();
+        self.emit(0x1400_0000, "b .reserved");
+        for &patch in [excluded, full].iter().chain(&samples[..group.samples().len()]) {
+            self.patch_neon_bcond(patch, self.words.len());
+        }
+        (count, done)
+    }
+
+    fn emit_write_barrier(
+        &mut self, owner: u8, value: u8, through_slice: bool, index: Option<u8>, window: Option<u32>,
+    ) {
+        let owner = if through_slice {
+            self.emit_ldr_offset(17, owner, 24);
+            17
+        } else {
+            owner
+        };
+        let null = (self.hosted_runtime && through_slice).then(|| self.emit_neon_cbz(owner));
+        let young = self.hosted_runtime.then(|| {
+            self.emit(0x3940_0008 | (u32::from(owner) << 5), format_args!("ldrb w8, [x{owner}]"));
+            self.emit(0x721C_051F, "tst w8, #48");
+            self.emit_neon_bcond(0)
+        });
+        let mut covered = None;
+        if self.hosted_runtime && let Some(ir) = index {
+            let add = 0x8B00_0000 | (u32::from(ir) << 16) | (3 << 10) | (9 << 5) | 9;
+            self.emit(add, format_args!("add x9, x9, x{ir}, lsl #3"));
+            if let Some(slot) = window {
+                use flisp_gc::nursery::AllocationWindow;
+                self.emit_stack(true, 8, slot);
+                self.emit_ldr_offset(8, 8, std::mem::offset_of!(AllocationWindow, dirty_card) as u32);
+                self.emit_xrr(0xcb00_0000, "sub", 8, 9, 8);
+                self.emit_cmp_imm(8, flisp_gc::heap::CARD_BYTES as u32, false);
+                covered = Some(self.emit_neon_bcond(3));
+            }
+        } else if self.hosted_runtime {
+            self.emit_cmp_imm(8, flisp_gc::object::HEADER_REMEMBERED_BIT as u32, false);
+            covered = Some(self.emit_neon_bcond(2));
+        }
+        self.emit_runtime_pair(owner, 1, value);
+        if self.hosted_runtime {
+            if index.is_some() {
+                self.emit_mov_rr(2, 9);
+            } else {
+                self.emit_mov_imm64(2, 0);
+            }
+        }
+        self.emit_runtime_call(RuntimeHelper::WriteBarrier);
+        for patch in [young, covered].into_iter().flatten() {
+            self.patch_neon_bcond(patch, self.words.len());
+        }
+        if let Some(patch) = null {
+            self.patch_neon_cbz(patch, self.words.len());
+        }
+    }
+
     fn emit_runtime_call(&mut self, helper: RuntimeHelper) {
         if let Some(syms) = &self.standalone_symbols {
             let addr = helper.address(syms) as u64;
@@ -2941,6 +3572,17 @@ impl Aarch64Codegen {
     fn emit_bl_trampoline(&mut self, trampoline_byte_off: usize) {
         let delta = (trampoline_byte_off / 4) as i64 - self.words.len() as i64;
         self.emit(0x9400_0000 | ((delta as u32) & 0x03FF_FFFF), "bl trampoline");
+    }
+
+    fn emit_window_check(&mut self, start: u8, end: u8, publish: &mut impl FnMut(&mut Self)) {
+        self.emit_cmp(start, end);
+        let reversed = self.emit_neon_bcond(8);
+        self.emit_cmp(end, 9);
+        let valid = self.emit_neon_bcond(9);
+        self.patch_neon_bcond(reversed, self.words.len());
+        publish(self);
+        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, end, Some(9));
+        self.patch_neon_bcond(valid, self.words.len());
     }
 
     fn emit_trap_call(&mut self, code: NativeTrapCode, detail_reg: u8, context_reg: Option<u8>) {
@@ -3008,9 +3650,14 @@ impl Aarch64Codegen {
         {
             return false;
         }
-        let Some((first_param, Type::Slice(_) | Type::ReadSlice(_))) = func.params.first() else {
-            return false;
-        };
+        let Some((first_param, first_ty)) = func.params.first() else { return false; };
+        let string = *first_ty == Type::String;
+        if string {
+            if !matches!(func.vector_idioms[0], LoopVectorIdiom::ByteCountScan { .. }
+                | LoopVectorIdiom::ByteFindScan { .. } | LoopVectorIdiom::ByteSumReduction { .. }) {
+                return false;
+            }
+        } else if !matches!(first_ty, Type::Slice(_) | Type::ReadSlice(_)) { return false; }
         if matches!(func.vector_idioms[0], LoopVectorIdiom::U64AffineTransform { .. }) {
             return false; // Handled by guarded prefix fast path before scalar prologue.
         }
@@ -3051,65 +3698,52 @@ impl Aarch64Codegen {
                 if func.params.len() == 1 && first_param == slice_param =>
             {
                 let Some(&init_val) = consts.get(init_acc) else { return false };
+                self.emit_neon_scan_input(string);
                 self.emit_neon_byte_sum(init_val as u64);
                 true
             }
-            LoopVectorIdiom::ByteCountScan { slice_param, needle, init_cnt, .. }
-                if first_param == slice_param =>
-            {
-                let Some(&init_val) = consts.get(init_cnt) else { return false };
-                let needle_reg = if let Some(&c) = consts.get(needle) {
-                    self.emit_mov_imm64(10, (c as u8) as u64);
-                    true
-                } else if func.params.len() == 2 && func.params[1].0 == *needle {
-                    let arg_reg = if self.has_runtime { 1u8 } else { 2u8 };
-                    self.emit(
-                        0x9240_1C0A | (u32::from(arg_reg) << 5),
-                        format_args!("and x10, x{arg_reg}, #0xff"),
-                    );
-                    true
-                } else {
-                    false
-                };
-                if needle_reg {
-                    self.emit_neon_byte_count(init_val as u64);
-                    true
-                } else {
-                    false
+            LoopVectorIdiom::ByteCountScan { .. } | LoopVectorIdiom::ByteFindScan { .. } => {
+                let Some((needle, result)) = byte_scan(func, &consts, &ARG_REGS, self.has_runtime) else { return false };
+                match needle {
+                    NeedleSource::Imm(byte) => self.emit_mov_imm64(10, u64::from(byte)),
+                    NeedleSource::Reg(reg) => self.emit_extend(10, reg, IntWidth::U8),
                 }
-            }
-            LoopVectorIdiom::ByteFindScan { slice_param, needle, not_found, .. }
-                if first_param == slice_param =>
-            {
-                let nf_imm = consts.get(not_found).copied();
-                let nf_is_len = func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                    i.result == *not_found
-                        && matches!(i.op, InstOp::SliceLen(s) if s == *slice_param)
-                });
-                if nf_imm.is_none() && !nf_is_len {
-                    return false;
+                self.emit_neon_scan_input(string);
+                match result {
+                    ScanResult::Count(seed) => self.emit_neon_byte_count(seed),
+                    ScanResult::Find { range: Some([lo, hi]), .. } => {
+                        self.emit_cmp(hi, 9);
+                        let invalid = self.emit_neon_bcond(8);
+                        self.emit_cmp(lo, hi);
+                        let empty = self.emit_neon_bcond(2);
+                        self.emit_xrr(0x8b00_0000, "add", 8, 8, lo);
+                        self.emit_xrr(0xcb00_0000, "sub", 9, hi, lo);
+                        self.emit_neon_byte_find(0, false, false, None);
+                        self.emit_xrr(0x8b00_0000, "add", 0, 0, lo);
+                        self.emit(0xd65f_03c0, "ret");
+                        self.patch_neon_bcond(empty, self.words.len());
+                        self.emit_mov_rr(0, hi);
+                        self.emit(0xd65f_03c0, "ret");
+                        self.patch_neon_bcond(invalid, self.words.len());
+                        return false;
+                    }
+                    ScanResult::Find { miss, range: None } => {
+                        self.emit_neon_byte_find(0, false, false, miss);
+                        self.emit(0xd65f_03c0, "ret");
+                    }
                 }
-                let needle_ok = if let Some(&c) = consts.get(needle) {
-                    self.emit_mov_imm64(10, (c as u8) as u64);
-                    true
-                } else if func.params.len() == 2 && func.params[1].0 == *needle {
-                    let arg_reg = if self.has_runtime { 1u8 } else { 2u8 };
-                    self.emit(
-                        0x9240_1C0A | (u32::from(arg_reg) << 5),
-                        format_args!("and x10, x{arg_reg}, #0xff"),
-                    );
-                    true
-                } else {
-                    false
-                };
-                if needle_ok {
-                    self.emit_neon_byte_find(nf_imm);
-                    true
-                } else {
-                    false
-                }
+                true
             }
             _ => false,
+        }
+    }
+
+    fn emit_neon_scan_input(&mut self, string: bool) {
+        if string {
+            self.emit_add_imm(8, 0, 16);
+            self.emit_ldr_offset(9, 0, 8);
+        } else {
+            self.emit_neon_slice_input();
         }
     }
 
@@ -3240,71 +3874,65 @@ impl Aarch64Codegen {
         pos
     }
 
-    /// NEON 16-byte/iter first-index byte search (`ldr q0` + `cmeq.16b` + `umaxv` + `rbit`/`clz`).
-    /// Expects `x10 = needle & 0xff`.
-    fn emit_neon_byte_find(&mut self, not_found_imm: Option<i64>) {
-        self.emit_neon_slice_input(); // x8 = ptr, x9 = len
-        self.emit(0x4E01_0D41, "dup v1.16b, w10");
-        self.emit_mov_imm64(11, 0); // x11 = i
-
-        let vec_loop = self.words.len();
-        self.emit_xrr(0xCB00_0000, "sub", 12, 9, 11); // x12 = len - i
-        self.emit_cmp_imm(12, 16, false);
-        let to_tail = self.emit_neon_bcond(3); // b.lo .tail
-        self.emit_xrr(0x8B00_0000, "add", 13, 8, 11);
-        self.emit_neon_ldr_q(0, 13, 0);
-        self.emit(0x6E21_8C00, "cmeq v0.16b, v0.16b, v1.16b");
-        self.emit(0x6E30_A802, "umaxv b2, v0.16b");
-        self.emit(0x0E01_3C4E, "umov w14, v2.b[0]");
-        let found_vec = self.words.len();
-        self.emit(0x3500_000E, "cbnz w14, .found_vec");
-        self.emit_add_imm(11, 11, 16);
-        let b_back = (vec_loop as i64 - self.words.len() as i64) as u32;
-        self.emit(0x1400_0000 | (b_back & 0x03FF_FFFF), "b .vec_loop");
-
-        // .found_vec: extract exact lowest matching lane (0..15) via umov + rbit + clz >> 3
-        let fv_pos = self.words.len();
-        let fv_delta = (fv_pos as i64 - found_vec as i64) as u32;
-        self.words[found_vec] = 0x3500_000E | ((fv_delta & 0x7FFFF) << 5);
-        self.emit(0x4E08_3C0E, "umov x14, v0.d[0]");
-        let in_low8 = self.words.len();
-        self.emit(0xB500_000E, "cbnz x14, .low8");
-        self.emit(0x4E18_3C0E, "umov x14, v0.d[1]");
-        self.emit_add_imm(11, 11, 8);
-        let low8_pos = self.words.len();
-        let l8_delta = (low8_pos as i64 - in_low8 as i64) as u32;
-        self.words[in_low8] = 0xB500_000E | ((l8_delta & 0x7FFFF) << 5);
-        self.emit(0xDAC0_01CE, "rbit x14, x14");
-        self.emit(0xDAC0_11CE, "clz x14, x14");
-        self.emit(0xD343_FDCE, "lsr x14, x14, #3");
-        self.emit_xrr(0x8B00_0000, "add", 0, 11, 14);
-        self.emit(0xD65F_03C0, "ret");
-
-        // .tail: scalar scan
-        self.patch_neon_bcond(to_tail, self.words.len());
-        let tail_loop = self.words.len();
-        self.emit_cmp(11, 9);
-        let not_found_b = self.emit_neon_bcond(2); // b.hs .not_found
-        self.emit(0x386B_690E, "ldrb w14, [x8, x11]");
-        self.emit_cmp(14, 10);
-        let found_tail = self.emit_neon_bcond(0); // b.eq .found_tail
-        self.emit_add_imm(11, 11, 1);
-        let tb_back = (tail_loop as i64 - self.words.len() as i64) as u32;
-        self.emit(0x1400_0000 | (tb_back & 0x03FF_FFFF), "b .tail_loop");
-
-        // .found_tail:
-        self.patch_neon_bcond(found_tail, self.words.len());
-        self.emit_mov_rr(0, 11);
-        self.emit(0xD65F_03C0, "ret");
-
-        // .not_found:
-        self.patch_neon_bcond(not_found_b, self.words.len());
-        if let Some(imm) = not_found_imm {
-            self.emit_mov_imm64(0, imm as u64);
-        } else {
-            self.emit_mov_rr(0, 9);
+    fn emit_neon_byte_find(&mut self, dst: u8, pair: bool, contains: bool, not_found: Option<i64>) {
+        let width = if pair { 2 } else { 1 };
+        self.emit_mov_imm64(11, 0);
+        self.emit_cmp_imm(9, width, false);
+        let empty = self.emit_neon_bcond(3);
+        self.emit_cmp_imm(9, width + 15, false);
+        let short = self.emit_neon_bcond(3);
+        self.emit(0xd100_0131 | ((width + 15) << 10), format_args!("sub x17, x9, #{}", width + 15));
+        self.neon_dup(0, 1, 10);
+        if pair {
+            self.emit(0xd348_fd50, "lsr x16, x10, #8");
+            self.neon_dup(0, 2, 16);
         }
-        self.emit(0xD65F_03C0, "ret");
+        let packet = self.words.len();
+        self.emit_xrr(0x8b00_0000, "add", 16, 8, 11);
+        self.emit_neon_ldr_q(0, 16, 0);
+        self.emit(0x6e21_8c00, "cmeq v0.16b, v0.16b, v1.16b");
+        if pair {
+            self.emit(0x3cc0_1203, "ldur q3, [x16, #1]");
+            self.emit(0x6e22_8c63, "cmeq v3.16b, v3.16b, v2.16b");
+            self.emit(0x4e23_1c00, "and v0.16b, v0.16b, v3.16b");
+        }
+        self.emit(0x0f0c_8400, "shrn v0.8b, v0.8h, #4");
+        self.emit(0x9e66_0010, "fmov x16, d0");
+        let found = self.words.len();
+        self.emit(0xb500_0010, "cbnz x16, found");
+        self.emit_cmp(11, 17);
+        let exhausted = self.emit_neon_bcond(2);
+        self.emit_add_imm(11, 11, 16);
+        self.emit_cmp(11, 17);
+        self.emit(0x9a91_316b, "csel x11, x11, x17, lo");
+        self.emit_neon_b_to(packet);
+
+        self.patch_neon_bcond(short, self.words.len());
+        self.emit(0xd100_0131 | (width << 10), format_args!("sub x17, x9, #{width}"));
+        let scalar = self.words.len();
+        if pair { self.emit(0x786b_6910, "ldrh w16, [x8, x11]"); }
+        else { self.emit(0x386b_6910, "ldrb w16, [x8, x11]"); }
+        self.emit_cmp(16, 10);
+        let matched = self.emit_neon_bcond(0);
+        self.emit_add_imm(11, 11, 1);
+        self.emit_cmp(11, 17);
+        let again = self.emit_neon_bcond(9);
+        self.patch_neon_bcond(again, scalar);
+        self.patch_neon_bcond(empty, self.words.len());
+        self.patch_neon_bcond(exhausted, self.words.len());
+        if let Some(imm) = not_found { self.emit_mov_imm64(dst, imm as u64); }
+        else { self.emit_mov_rr(dst, 9); }
+        let done = self.emit_neon_bcond(14);
+        self.patch_neon_cbz(found, self.words.len());
+        if !contains {
+            self.emit(0xdac0_0210, "rbit x16, x16");
+            self.emit(0xdac0_1210, "clz x16, x16");
+            self.emit(0x8b50_096b, "add x11, x11, x16, lsr #2");
+        }
+        self.patch_neon_bcond(matched, self.words.len());
+        if contains { self.emit_mov_imm64(dst, 1); }
+        else { self.emit_mov_rr(dst, 11); }
+        self.patch_neon_bcond(done, self.words.len());
     }
 
     fn patch_neon_bcond(&mut self, pos: usize, target: usize) {
@@ -3435,7 +4063,6 @@ impl Aarch64Codegen {
 
     /// ARMv8-A 4x-unrolled 64-byte/iter NEON `UADALP + UADDLV` unsigned byte sum reduction!
     fn emit_neon_byte_sum(&mut self, init_acc: u64) {
-        self.emit_neon_slice_input(); // x8 = ptr, x9 = len
         self.emit_mov_imm64(0, init_acc); // x0 = running total
 
         // Outer chunk loop: while x9 >= 64, process min(x9 >> 6, 127) chunks (max 127*510 < 65535 per H lane!)
@@ -3506,10 +4133,9 @@ impl Aarch64Codegen {
     /// ARMv8-A 2x-unrolled 32-byte/iter NEON `CMEQ.16B + SUB.16B + UADDLV` byte-count scanner!
     /// Precondition: masked needle byte is in `x10`.
     fn emit_neon_byte_count(&mut self, init_cnt: u64) {
-        self.emit_neon_slice_input(); // x8 = ptr, x9 = len
         self.emit_mov_imm64(0, init_cnt);
         // Broadcast needle byte in w10 to all 16 lanes of v5.16b
-        self.emit(0x4E01_0C00 | (10 << 5) | 5, "dup v5.16b, w10");
+        self.neon_dup(0, 5, 10);
 
         let outer = self.words.len();
         self.emit(0xF100_813F, "cmp x9, #32");

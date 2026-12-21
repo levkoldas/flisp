@@ -28,6 +28,7 @@ pub struct CompileArtifacts {
     pub syms: SymbolInterner,
     pub origins: OriginTable,
     pub typed: TypedModule,
+    pub eval_instances: flisp_opt::monomorph::NominalInstances,
     pub eval_type_functions: Vec<flisp_ir::TypeFunctionDef>,
     pub eval_protocol_defs: Vec<flisp_ir::ProtocolDef>,
     pub eval_protocol_impls: Vec<flisp_ir::ProtocolImpl>,
@@ -138,7 +139,9 @@ fn compile_source_inner(
             def.exported |= public_definitions.contains(&def.id);
         }
     }
+    let eval_instances;
     let mut declarations = if matches!(lowering, Lowering::Object { .. }) {
+        eval_instances = HashMap::new();
         let decls = specialize_object(&mut typed, &mut syms, &mut diags, &expanded.external_declarations, |id| {
             expanded.imported_definitions.contains_key(&id)
         });
@@ -151,7 +154,7 @@ fn compile_source_inner(
         public_definitions.retain(|id| live_local.contains(id));
         decls
     } else {
-        monomorphize_module(&mut typed, &mut syms, &mut diags);
+        eval_instances = monomorphize_module(&mut typed, &mut syms, &mut diags).instances;
         Vec::new()
     };
     if diags.has_errors() {
@@ -243,6 +246,7 @@ fn compile_source_inner(
         syms,
         origins,
         typed,
+        eval_instances,
         eval_type_functions,
         eval_protocol_defs,
         eval_protocol_impls,
@@ -804,14 +808,11 @@ pub(crate) fn inspect_native(target: TargetTriple, ssa: &SsaModule, assembly: bo
             Ok((out.stack_maps, out.asm_listing))
         }
         TargetTriple::LinuxAarch64 => {
-            let mut cg = Aarch64Codegen::new_with_runtime(
-                flisp_codegen::RuntimeSymbols::default(),
-                flisp_codegen::ConstPoolBase::default(),
-            );
+            let mut cg = Aarch64Codegen::new_hosted_relocatable(flisp_codegen::ConstPoolBase::default(), false);
             if assembly {
                 cg.collect_assembly_listing();
             }
-            let out = cg.compile_module(ssa);
+            let out = cg.compile_functions_managed(ssa.functions.iter(), &mut flisp_ir::NativeTypeTags::default())?;
             Ok((out.stack_maps, out.asm_listing))
         }
         TargetTriple::Wasm32 => Err("native machine listings and stack maps are not supported for WebAssembly".into()),

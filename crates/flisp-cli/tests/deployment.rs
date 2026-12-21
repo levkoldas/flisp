@@ -131,6 +131,7 @@ fn bundle_runs_native_runtime_without_sources_or_search_paths() {
     fs::write(source.join("program.fl"), format!(r#"
         (module program
           (import helper)
+          (record (Input T) (value T))
           (def eval-op (vau (expr) env Any (eval expr env)))
           (def other-op (vau (expr) env Any (box 999)))
           (defn select-array ((n I64)) Any
@@ -139,7 +140,9 @@ fn bundle_runs_native_runtime_without_sources_or_search_paths() {
             (let* ((base (as-i64 (args-count)))
                    (seed (expect (Array I64 2) (select-array base)))
                    (op (if (= base 3) eval-op other-op))
-                   (n (expect I64 (operate op (capture-environment base seed) (+ base (array-ref seed 0)))))
+                   (wrapped (make-Input (make-Input base)))
+                   (n (expect I64 (operate op (capture-environment base seed wrapped)
+                                (+ (Input-value (expect (Input I64) (box (Input-value wrapped)))) (array-ref seed 0)))))
                    (answer (with-task-scope (scope)
                              (await (scope-spawn scope (fn () (+ n 2))))))
                    (big (big* {BIG_LITERAL} (i64->bigint answer)))
@@ -165,6 +168,14 @@ fn bundle_runs_native_runtime_without_sources_or_search_paths() {
     let start = footer - size;
     assert!(!corrupt[start..footer].windows(BIG_LITERAL.len()).any(|s| s == BIG_LITERAL.as_bytes()),
         "bundle payload must not embed the original source");
+    let image = &mut corrupt[start..footer];
+    let version: [u8; 4] = image[4..8].try_into().unwrap();
+    for stale in 2u32..=10 {
+        image[4..8].copy_from_slice(&stale.to_le_bytes());
+        assert!(matches!(flisp_runtime::NativeProgram::decode(image),
+            Err(error) if error.contains(&format!("unsupported native image format version {stale}"))));
+    }
+    image[4..8].copy_from_slice(&version);
     corrupt[start + size / 2] ^= 1;
     fs::write(&duplicate, corrupt).unwrap();
     fs::remove_dir_all(&source).unwrap();
@@ -217,6 +228,8 @@ fn hosted_file_reads_validate_text_and_preserve_binary_and_slice_bytes() {
           (let* ((bytes (file-read-bytes "input.bin"))
                  (view (subslice (buffer->read-slice bytes) 62900 65547)))
             (file-write-bytes "view.bin" view)
+            (file-write-bytes "middle.bin" (subslice (buffer->read-slice bytes) 111usize 127usize))
+            (file-write-bytes "nested.bin" (subslice view 1usize 12usize))
             (file-write-bytes "snapshot.bin" (freeze-buffer bytes))
             (file-write-bytes "array.bin" (make-array (Array U8 3) 255u8))
             (if (and (string=? (file-read "text.txt") "🦀\0λ")
@@ -227,6 +240,8 @@ fn hosted_file_reads_validate_text_and_preserve_binary_and_slice_bytes() {
     for flags in [&[][..], &["-O0"][..]] {
         success(cli().current_dir(&tmp.0).args(["run", "io.fl", "--stress-gc"]).args(flags).output().unwrap());
         assert_eq!(fs::read(tmp.0.join("view.bin")).unwrap(), &bytes[62900..]);
+        assert_eq!(fs::read(tmp.0.join("middle.bin")).unwrap(), &bytes[111..127]);
+        assert_eq!(fs::read(tmp.0.join("nested.bin")).unwrap(), &bytes[62901..62912]);
         assert_eq!(fs::read(tmp.0.join("snapshot.bin")).unwrap(), bytes);
         assert_eq!(fs::read(tmp.0.join("array.bin")).unwrap(), [255; 3]);
     }

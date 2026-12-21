@@ -65,11 +65,7 @@ impl<'a> Demand<'a> {
             }
         };
         let edge = |demand: &mut Self, target: BlockId, args: &[ValueId]| {
-            if private.is_some() {
-                demand.forward(base, args, base, &function.block(target).params);
-            } else {
-                demand.mark_all(base, args);
-            }
+            demand.forward(base, args, base, &function.block(target).params);
         };
         for block in &function.blocks {
             for inst in &block.insts {

@@ -108,10 +108,15 @@ fn wasm_strings_use_utf8_and_start_before_source_initializers() {
           (defn unused () String "unreachable literal: no final image storage"))
     "#).unwrap();
     fs::write(&app, r#"
-        (module app (import lib (tail join)) (export main index window-count)
+        (module app (import lib (tail join)) (export main index window-count byte-copy)
           (def head String "λ")
           (def text String (join head tail))
           (defn index ((at USize)) U8 (string-byte-at text at))
+          (defn byte-copy ((at USize)) U8 (buffer-ref (string->bytes text) at))
+          (defn sum ((s String)) USize
+            (loop ((i 0usize) (total 0usize))
+              (if (= i (string-byte-len s)) total
+                  (recur (+ i 1usize) (+ total (as-usize (string-byte-at s i)))))))
           (defn window-count ((start USize) (end USize)) USize
             (string-char-count (string-slice text start end)))
           (defn main () I64
@@ -123,6 +128,7 @@ fn wasm_strings_use_utf8_and_start_before_source_initializers() {
                        (not (string=? text "λ\0🦞"))
                        (not (string=? text "λ"))
                        (= (string-byte-len text) 7)
+                       (= (sum head) 393usize) (= (sum "") 0usize)
                        (= (string-char-count text) 3)
                        (= (window-count 7 7) 0)
                        (= (ref bytes 2) 64u8)
@@ -135,8 +141,11 @@ fn wasm_strings_use_utf8_and_start_before_source_initializers() {
         success(tmp.cli(&args));
         execute_module(&tmp, r#"
             assert.equal(main(), 42n);
-            const { index, 'window-count': count } = new WebAssembly.Instance(module).exports;
-            for (const i of [7n, 0x100000000n, -1n]) assert.throws(() => index(i), WebAssembly.Exception);
+            const { index, 'window-count': count, 'byte-copy': copy } = new WebAssembly.Instance(module).exports;
+            for (const at of [index, copy]) {
+                assert.equal(at(1n), 187);
+                for (const i of [7n, 0x100000000n, -1n]) assert.throws(() => at(i), WebAssembly.Exception);
+            }
             assert.equal(count(2n, 7n), 2n);
             for (const [start, end] of [[1n, 3n], [0n, 4n], [5n, 4n], [0n, 8n], [0n, 0x100000000n]]) {
                 assert.throws(() => count(start, end), WebAssembly.Exception);

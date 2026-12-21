@@ -12,10 +12,146 @@ use flisp_ir::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
-const MAX_SPECIALIZATION_DEPTH: usize = 128;
+pub const MAX_SPECIALIZATION_DEPTH: usize = 128;
+pub const MAX_EXPANSION_WORK: usize = 32_768;
+const DIVERGING_SPECIALIZATION: &str = "specialization does not converge; recursive instantiation keeps changing type arguments";
+
+pub type NominalInstances = HashMap<TypeId, (TypeId, Vec<Type>)>;
+
+type InstanceIndex<'a> = HashMap<std::borrow::Cow<'a, (TypeId, Vec<Type>)>, TypeId>;
+
+#[derive(Clone, Copy)]
+struct Expansion {
+    depth: usize,
+    work: usize,
+}
+
+impl Expansion {
+    const LEAF: Self = Self { depth: 1, work: 1 };
+
+    fn include(&mut self, child: Self) -> Result<(), &'static str> {
+        self.depth = self.depth.max(1 + child.depth);
+        self.work = self.work.saturating_add(child.work);
+        if self.depth > MAX_SPECIALIZATION_DEPTH || self.work > MAX_EXPANSION_WORK {
+            return Err("nominal type expansion exceeds the depth or work limit");
+        }
+        Ok(())
+    }
+}
+
+pub struct NominalSeed<'a> {
+    existing: Option<&'a NominalInstances>,
+    added: NominalInstances,
+    index: InstanceIndex<'a>,
+    declarations: usize,
+    expansions: Vec<Expansion>,
+}
+
+impl<'a> NominalSeed<'a> {
+    fn empty(declarations: usize) -> Self {
+        Self {
+            existing: None,
+            added: HashMap::new(),
+            index: HashMap::new(),
+            declarations,
+            expansions: Vec::new(),
+        }
+    }
+
+    fn from_instances(defs: &[TypeDef], instances: &'a NominalInstances) -> Result<Self, &'static str> {
+        let declarations = defs.len().checked_sub(instances.len()).ok_or("invalid nominal instance count")?;
+        let mut seed = Self::empty(declarations);
+        seed.existing = Some(instances);
+        seed.index.reserve(instances.len());
+        seed.expansions.reserve(instances.len());
+        for (i, def) in defs.iter().enumerate() {
+            if def.id.0 as usize != i { return Err("invalid nominal definition index"); }
+            if i < declarations { continue; }
+            let application = instances.get(&def.id).ok_or("missing nominal instance")?;
+            let (source, args) = application;
+            let original = defs[..declarations].get(source.0 as usize).ok_or("invalid nominal instance declaration")?;
+            if !def.type_params.is_empty() || args.is_empty() || original.type_params.len() != args.len() {
+                return Err("invalid nominal instance arity");
+            }
+            seed.push_expansion(args, &defs[..i])?;
+            if seed.index.insert(std::borrow::Cow::Borrowed(application), def.id).is_some() {
+                return Err("duplicate nominal instance");
+            }
+        }
+        Ok(seed)
+    }
+
+    pub fn new(defs: &[TypeDef], instances: &'a NominalInstances) -> Result<Self, &'static str> {
+        let seed = Self::from_instances(defs, instances)?;
+        for def in defs {
+            let params = def.type_params.len();
+            let visible = if params == 0 { defs } else { &defs[..seed.declarations] };
+            let check = |ty: &Type| seed.expansion(ty, visible, params, 0).map(|_| ());
+            match def.kind.effective() {
+                TypeDefKind::Record(rec) => rec.fields.iter().try_for_each(|field| check(&field.ty))?,
+                TypeDefKind::Sum(sum) => sum.variants.iter().flat_map(|v| &v.fields).try_for_each(check)?,
+                TypeDefKind::Opaque { .. } => {}
+            }
+        }
+        Ok(seed)
+    }
+
+    fn push_expansion(&mut self, args: &[Type], defs: &[TypeDef]) -> Result<(), &'static str> {
+        let mut shape = Expansion::LEAF;
+        for arg in args {
+            shape.include(self.expansion(arg, defs, 0, 1)?)?;
+        }
+        self.expansions.push(shape);
+        Ok(())
+    }
+
+    fn expansion(&self, ty: &Type, defs: &[TypeDef], params: usize, depth: usize) -> Result<Expansion, &'static str> {
+        if depth >= MAX_SPECIALIZATION_DEPTH { return Err("nominal type exceeds the depth limit"); }
+        let mut shape = Expansion::LEAF;
+        match ty {
+            Type::Var(_) => return Err("unresolved nominal type variable"),
+            Type::GenericParam(i) if *i as usize >= params => return Err("invalid nominal type parameter"),
+            Type::Named { def, args } => {
+                let index = def.0 as usize;
+                let layout = defs.get(index).ok_or("invalid nominal type reference")?;
+                if args.len() != layout.type_params.len() || (params == 0 && !args.is_empty()) {
+                    return Err("invalid nominal type application");
+                }
+                if index >= self.declarations {
+                    return self.expansions.get(index - self.declarations).copied().ok_or("cyclic nominal type instance");
+                }
+            }
+            Type::Fn { arity, effects, .. } => {
+                shape.work += arity.keys.len() + arity.nullable_payloads.len() + effects.vars.len();
+            }
+            _ => {}
+        }
+        for child in ty.children() {
+            shape.include(self.expansion(child, defs, params, depth + 1)?)?;
+        }
+        Ok(shape)
+    }
+
+    pub fn check_concrete(&self, ty: &Type, defs: &[TypeDef]) -> Result<(), &'static str> {
+        self.expansion(ty, defs, 0, 0).map(|_| ())
+    }
+
+    pub fn declaration_count(&self) -> usize { self.declarations }
+
+    pub fn specialize_eval(
+        self, module: &mut TypedModule, syms: &mut SymbolInterner, diags: &mut DiagnosticBag, layouts: Vec<TypeDef>,
+    ) -> MonomorphReport {
+        specialize(module, syms, diags, &[], |_| false, false, Some(self), Some(layouts)).0
+    }
+
+    fn get(&self, id: &TypeId) -> Option<&(TypeId, Vec<Type>)> {
+        self.added.get(id).or_else(|| self.existing?.get(id))
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct MonomorphReport {
+    pub instances: NominalInstances,
     pub specialized_functions: usize,
     pub specialized_types: usize,
     pub resolved_protocol_calls: usize,
@@ -37,7 +173,30 @@ pub fn monomorphize_module(
     syms: &mut SymbolInterner,
     diags: &mut DiagnosticBag,
 ) -> MonomorphReport {
-    specialize(module, syms, diags, &[], |_| false, false).0
+    specialize_with_instances(module, syms, diags, HashMap::new())
+}
+
+pub fn specialize_with_instances(
+    module: &mut TypedModule, syms: &mut SymbolInterner, diags: &mut DiagnosticBag, instances: NominalInstances,
+) -> MonomorphReport {
+    let seed = if instances.is_empty() {
+        None
+    } else {
+        match NominalSeed::from_instances(&module.type_defs, &instances) {
+            Ok(seed) => Some(seed),
+            Err(message) => {
+                diags.error(message, Span::DUMMY);
+                return MonomorphReport { instances, ..Default::default() };
+            }
+        }
+    };
+    let mut report = specialize(module, syms, diags, &[], |_| false, false, seed, None).0;
+    if !instances.is_empty() {
+        let mut merged = instances;
+        merged.extend(report.instances);
+        report.instances = merged;
+    }
+    report
 }
 
 pub fn specialize_object(
@@ -47,7 +206,7 @@ pub fn specialize_object(
     external_declarations: &[ImportDeclaration],
     imported: impl Fn(BindingId) -> bool,
 ) -> Vec<ImportDeclaration> {
-    specialize(module, syms, diags, external_declarations, imported, true).1
+    specialize(module, syms, diags, external_declarations, imported, true, None, None).1
 }
 
 fn specialize(
@@ -57,12 +216,25 @@ fn specialize(
     external_declarations: &[ImportDeclaration],
     imported: impl Fn(BindingId) -> bool,
     is_object: bool,
+    seed: Option<NominalSeed<'_>>,
+    layouts: Option<Vec<TypeDef>>,
 ) -> (MonomorphReport, Vec<ImportDeclaration>) {
-    let mut mono = Monomorphizer::new(module);
+    let existing = layouts.as_ref().map_or(0, Vec::len);
+    let mut mono = Monomorphizer::new(module, layouts);
+    if let Some(seed) = seed { mono.spec_to_orig = seed; }
+    if existing == 0 {
+        for (i, def) in module.type_defs.iter().enumerate() {
+            if def.type_params.is_empty() {
+                mono.type_defs[i].kind = mono.specialize_typedef_kind(&def.kind, &[], syms);
+            }
+        }
+        mono.report_type_error(Span::DUMMY, syms, diags);
+    }
     let (defs, declarations, spec_origins) =
         mono.run(&module.defs, syms, diags, external_declarations, imported, is_object);
-    let Monomorphizer { mut type_defs, report, .. } = mono;
-    let sendable_flags: Vec<bool> = type_defs
+    let Monomorphizer { mut type_defs, mut report, spec_to_orig, .. } = mono;
+    report.instances = spec_to_orig.added;
+    let sendable_flags: Vec<bool> = type_defs[existing..]
         .iter()
         .map(|td| {
             if td.type_params.is_empty() {
@@ -72,7 +244,7 @@ fn specialize(
             }
         })
         .collect();
-    for (td, is_s) in type_defs.iter_mut().zip(sendable_flags) {
+    for (td, is_s) in type_defs[existing..].iter_mut().zip(sendable_flags) {
         td.is_sendable = is_s;
     }
     module.defs = defs;
@@ -2055,7 +2227,7 @@ fn collect_control_effect_inst_pass(
     pass: EffectInstPass,
     module_has_capture: bool,
     module_has_suspend: bool,
-    spec_to_orig: &HashMap<TypeId, (TypeId, Vec<Type>)>,
+    spec_to_orig: &NominalSeed<'_>,
     out: &mut HashMap<EffectVarId, EffectSet>,
 ) {
     match (template, actual) {
@@ -2179,7 +2351,7 @@ fn extract_control_effect_inst(
     actual: &Type,
     module_has_capture: bool,
     module_has_suspend: bool,
-    spec_to_orig: &HashMap<TypeId, (TypeId, Vec<Type>)>,
+    spec_to_orig: &NominalSeed<'_>,
 ) -> Vec<(EffectVarId, EffectSet)> {
     let mut map = HashMap::new();
     collect_control_effect_inst_pass(
@@ -2418,10 +2590,7 @@ struct Monomorphizer<'module> {
     ext_decls: HashMap<BindingId, Type>,
     orig_type_defs: &'module [TypeDef],
     type_defs: Vec<TypeDef>,
-    /// `(orig_type_id, concrete_type_args) -> specialized_type_id`
-    spec_types: HashMap<(TypeId, Vec<Type>), TypeId>,
-    /// Reverse mapping `specialized_type_id -> (orig_type_id, concrete_type_args)` for protocol pattern matching.
-    spec_to_orig: HashMap<TypeId, (TypeId, Vec<Type>)>,
+    spec_to_orig: NominalSeed<'module>,
     /// `(orig_binding_id, concrete_type_args, control_effect_inst) -> specialized_binding_id`
     spec_funcs: HashMap<(BindingId, Vec<Type>, Vec<(EffectVarId, EffectSet)>), BindingId>,
     /// `protocol_method_binding_id -> (ProtocolId, method_name)`
@@ -2437,13 +2606,13 @@ struct Monomorphizer<'module> {
     active_aliases: HashSet<(BindingId, Vec<Type>, Vec<(EffectVarId, EffectSet)>)>,
     depth: usize,
     invalid_type: Option<Type>,
-    exceeded_depth: bool,
+    specialization_error: Option<&'static str>,
     next_bid: u32,
     report: MonomorphReport,
 }
 
 impl<'module> Monomorphizer<'module> {
-    fn new(module: &'module TypedModule) -> Self {
+    fn new(module: &'module TypedModule, layouts: Option<Vec<TypeDef>>) -> Self {
         let mut orig_defs = HashMap::with_capacity(module.defs.len());
         let mut max_bid = 0x5000_0000u32;
         for d in &module.defs {
@@ -2467,9 +2636,8 @@ impl<'module> Monomorphizer<'module> {
             orig_defs,
             ext_decls: HashMap::new(),
             orig_type_defs: &module.type_defs,
-            type_defs: module.type_defs.clone(),
-            spec_types: HashMap::new(),
-            spec_to_orig: HashMap::new(),
+            type_defs: layouts.unwrap_or_else(|| module.type_defs.clone()),
+            spec_to_orig: NominalSeed::empty(module.type_defs.len()),
             spec_funcs: HashMap::new(),
             proto_methods,
             proto_defs,
@@ -2483,7 +2651,7 @@ impl<'module> Monomorphizer<'module> {
             active_aliases: HashSet::new(),
             depth: 0,
             invalid_type: None,
-            exceeded_depth: false,
+            specialization_error: None,
             next_bid: max_bid,
             report: MonomorphReport::default(),
         }
@@ -2511,17 +2679,6 @@ impl<'module> Monomorphizer<'module> {
         for decl in external_declarations {
             self.ext_decls.insert(decl.id, decl.signature.ty.clone());
         }
-        // Concrete nominal declarations need complete field types before rewriting patterns.
-        let orig_td_count = self.orig_type_defs.len();
-        for i in 0..orig_td_count {
-            if !self.orig_type_defs[i].type_params.is_empty() {
-                continue;
-            }
-            let kind = &self.orig_type_defs[i].kind;
-            let new_kind = self.specialize_typedef_kind(kind, &[], syms);
-            self.type_defs[i].kind = new_kind;
-        }
-        self.report_type_error(Span::DUMMY, syms, diags);
 
         // Imported concrete definitions are ABI declarations, not codegen
         // roots. Generic templates are instantiated on demand below.
@@ -2890,8 +3047,8 @@ impl<'module> Monomorphizer<'module> {
             diags.push(Diagnostic::error(format!("cannot specialize unresolved type `{}`", ty.format(syms, &self.type_defs)))
                 .with_code("E0233").with_span(span, "a concrete type is required here"));
         }
-        if std::mem::take(&mut self.exceeded_depth) {
-            diags.push(Diagnostic::error("specialization does not converge; recursive instantiation keeps changing type arguments")
+        if let Some(message) = self.specialization_error.take() {
+            diags.push(Diagnostic::error(message)
                 .with_code("E0234").with_span(span, "expanding specialization"));
         }
     }
@@ -3098,18 +3255,23 @@ impl<'module> Monomorphizer<'module> {
         if conc_args.is_empty() || conc_args.iter().any(Type::has_generic_or_var) {
             return orig_tid;
         }
-        let key = (orig_tid, conc_args.clone());
-        if let Some(&existing) = self.spec_types.get(&key) {
+        let key = (orig_tid, conc_args);
+        if let Some(&existing) = self.spec_to_orig.index.get(&key) {
             return existing;
         }
+        let conc_args = &key.1;
         if self.depth >= MAX_SPECIALIZATION_DEPTH {
-            self.exceeded_depth = true;
+            self.specialization_error.get_or_insert(DIVERGING_SPECIALIZATION);
+            return orig_tid;
+        }
+        if let Err(message) = self.spec_to_orig.push_expansion(conc_args, &self.type_defs) {
+            self.specialization_error.get_or_insert(message);
             return orig_tid;
         }
         let orig = &self.orig_type_defs[orig_tid.0 as usize];
         let new_tid = TypeId(self.type_defs.len() as u32);
-        let identity = orig.specialized_identity(&conc_args, &self.type_defs, syms);
-        let abi_identity = orig.specialized_abi_identity(&conc_args, &self.type_defs, syms);
+        let identity = orig.specialized_identity(conc_args, &self.type_defs, syms);
+        let abi_identity = orig.specialized_abi_identity(conc_args, &self.type_defs, syms);
         let base_name = syms.resolve(orig.name).to_owned();
         let arg_names: Vec<String> = conc_args
             .iter()
@@ -3118,8 +3280,7 @@ impl<'module> Monomorphizer<'module> {
         let spec_name = syms.intern(&format!("{base_name}${}", arg_names.join("$")));
 
         // Insert BEFORE recursing on fields so recursive generic ADTs like `(List T)` terminate!
-        self.spec_types.insert(key, new_tid);
-        self.spec_to_orig.insert(new_tid, (orig_tid, conc_args.clone()));
+        self.spec_to_orig.index.insert(std::borrow::Cow::Owned(key.clone()), new_tid);
         self.type_defs.push(TypeDef {
             id: new_tid,
             name: spec_name,
@@ -3133,7 +3294,8 @@ impl<'module> Monomorphizer<'module> {
         self.report.specialized_types += 1;
 
         self.depth += 1;
-        let new_kind = self.specialize_typedef_kind(&orig.kind, &conc_args, syms);
+        let new_kind = self.specialize_typedef_kind(&orig.kind, conc_args, syms);
+        self.spec_to_orig.added.insert(new_tid, key);
         self.depth -= 1;
         self.type_defs[new_tid.0 as usize].kind = new_kind;
         new_tid
@@ -3153,8 +3315,8 @@ impl<'module> Monomorphizer<'module> {
         if let Some(&existing) = self.spec_funcs.get(&key) {
             return existing;
         }
-        if self.depth >= MAX_SPECIALIZATION_DEPTH {
-            self.exceeded_depth = true;
+        if self.depth >= MAX_SPECIALIZATION_DEPTH || self.specialization_error.is_some() {
+            self.specialization_error.get_or_insert(DIVERGING_SPECIALIZATION);
             return orig_bid;
         }
         let spec_bid = self.fresh_bid();

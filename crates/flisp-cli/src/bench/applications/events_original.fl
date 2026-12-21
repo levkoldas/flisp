@@ -1,0 +1,40 @@
+(import std::core (Option None Some))
+(import std::map)
+(import std::vec)
+
+(record Hit (time U64) (bytes U64))
+
+(defn bucket ((index (HashMap U64 (Vec Hit))) (user U64)) (Vec Hit)
+  (match (hash-map-get-opt index user)
+    ((Some hits) hits)
+    (None (let ((hits (the (Vec Hit) (vec-new))))
+            (hash-map-set! index user hits)
+            hits))))
+
+(defn sessions ((hits (Vec Hit)) (digest U64)) U64
+  (loop ((i 0usize) (last 0u64) (bytes 0u64) (acc digest))
+    (if (= i (vec-len hits))
+        (mix acc bytes)
+        (let* ((hit (vec-get hits i))
+               (time (Hit-time hit))
+               (start (and (!= i 0usize) (> (- time last) 300u64))))
+          (recur (+ i 1) time
+                 (+ (if start 0u64 bytes) (Hit-bytes hit))
+                 (if start (mix acc bytes) acc))))))
+
+(defn workload ((n USize)) U64
+  (let ((index (the (HashMap U64 (Vec Hit)) (hash-map-new))))
+    (loop ((i 0usize) (state 17u64))
+      (if (= i n) ()
+          (let* ((next (mix state 1013904223u64))
+                 (user (bit-and (shr next 32u32) 255u64))
+                 (bytes (+ 64u64 (bit-and next 4095u64))))
+            (vec-push! (bucket index user) (make-Hit (as-u64 i) bytes))
+            (recur (+ i 1) next))))
+    (checkpoint)
+    (loop ((user 0u64) (digest 0u64))
+      (if (= user 256u64) digest
+          (recur (+ user 1)
+            (match (hash-map-get-opt index user)
+              ((Some hits) (sessions hits (mix digest user)))
+              (None digest)))))))

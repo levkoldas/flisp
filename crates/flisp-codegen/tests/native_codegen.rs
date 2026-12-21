@@ -135,6 +135,429 @@ for line in sys.stdin:
     assert!(child.wait().unwrap().success());
 }
 
+fn assert_packed_kernel(ssa: &SsaModule, jit: &JitModule, opcode: u8) {
+    let baseline = X86_64Codegen::new(CallingConv::SysV).compile_module(ssa);
+    assert!(baseline.code.windows(3).any(|b| b == [0x66, 0x0f, opcode]));
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        let code = jit.machine_code();
+        assert!(code.windows(3).any(|b| b[0] == 0xc5 && b[1] & 7 == 5 && b[2] == opcode)
+            || code.windows(4).any(|b| b[0] == 0xc4 && b[1] & 31 == 1 && b[2] & 7 == 5 && b[3] == opcode)
+            || code.windows(5).any(|b| b[0] == 0x62 && b[1] & 7 == 1 && b[3] & 0x60 == 0x40 && b[4] == opcode));
+        assert!(code.windows(3).any(|b| b == [0xc5, 0xf8, 0x77]));
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn strided_and_nonlinear_reductions_keep_all_words_seeds_and_tails() {
+    let ssa = compile_to_ssa(r#"
+        (defn pair-dot ((xs (ReadSlice U64))) U64
+          (loop ((i 0usize) (a 17u64))
+            (if (< (+ i 1) (length xs))
+                (recur (+ i 2) (+ a (* (ref xs i) (ref xs (+ i 1))))) a)))
+        (defn quads ((xs (ReadSlice U64))) U64
+          (loop ((i 0usize) (a 1337u64))
+            (if (< (+ i 3) (length xs))
+                (recur (+ i 4) (bit-xor a (+ (* (ref xs (+ i 3)) (ref xs i))
+                                            (- (ref xs (+ i 1)) (ref xs (+ i 2)))))) a)))
+        (defn squares ((xs (ReadSlice U64))) U64
+          (loop ((i 0usize) (a 5u64))
+            (if (< i (length xs))
+                (let ((v (bit-xor 7u64 (ref xs i)))) (recur (+ i 1) (+ a (* v v)))) a)))
+        (defn mask-all ((xs (ReadSlice U64))) U64
+          (loop ((i 0usize) (a 18446744073709551613u64))
+            (if (< i (length xs))
+                (recur (+ i 1) (bit-and a (bit-or (ref xs i) 4294967296u64))) a)))
+        (defn choose ((xs (ReadSlice I64))) I64
+          (loop ((i 0usize) (a 1i64))
+            (if (< i (length xs))
+                (let ((v (ref xs i))) (recur (+ i 1) (+ a (if (< v 100) (- 2 v) (+ v 4))))) a)))
+    "#);
+    for f in &ssa.functions {
+        assert!(matches!(f.vector_idioms.as_slice(), [flisp_ir::LoopVectorIdiom::VectorLoop { .. }]), "{}: {:?}", f.name, f.vector_idioms);
+    }
+    let jit = JitModule::compile(&ssa).unwrap();
+    let data: Vec<_> = (0..284u64).map(|i| i.wrapping_mul(0x9e3779b97f4a7c15)).collect();
+    for n in 0..=274 {
+        let xs = &data[1..1+n];
+        let pair = xs.chunks_exact(2).fold(17u64, |a,p| a.wrapping_add(p[0].wrapping_mul(p[1])));
+        let quad = xs.chunks_exact(4).fold(1337, |a,q| a ^ q[3].wrapping_mul(q[0]).wrapping_add(q[1].wrapping_sub(q[2])));
+        let sq = xs.iter().fold(5u64, |a,&x| a.wrapping_add((x ^ 7).wrapping_pow(2)));
+        let mask = xs.iter().fold(u64::MAX-2, |a,&x| a & (x | (1<<32)));
+        let choose = xs.iter().fold(1u64, |a,&x| a.wrapping_add(if (x as i64) < 100 {2u64.wrapping_sub(x)} else {x.wrapping_add(4)}));
+        for (name, expected) in [("pair-dot",pair),("quads",quad),("squares",sq),("mask-all",mask),("choose",choose)] {
+            assert_eq!(unsafe { jit.call_slice_u64_to_u64(name,xs) }, Some(expected), "{name} len={n}");
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn vector_streams_apply_runtime_coefficients_and_preserve_alias_order() {
+    let ssa = compile_to_ssa(r#"
+        (defn dot ((xs (ReadSlice U64)) (ys (ReadSlice U64))) U64
+          (loop ((i 0usize) (a 19u64))
+            (if (< i (length xs))
+                (recur (+ i 1) (+ a (* (ref xs i) (ref ys i)))) a)))
+        (defn map-two ((dst (Slice U64)) (src (ReadSlice U64)) (factor U64) (bias U64)) Unit
+          (loop ((i 0usize))
+            (if (< i (length src))
+                (begin (set! dst i (+ (* factor (ref src i)) bias)) (recur (+ i 1))) ())))
+    "#);
+    for f in &ssa.functions {
+        assert!(matches!(f.vector_idioms.as_slice(), [flisp_ir::LoopVectorIdiom::VectorLoop { .. }]), "{}: {:?}", f.name, f.vector_idioms);
+    }
+    let jit = JitModule::compile(&ssa).unwrap();
+    type Dot = unsafe extern "C" fn(*const u64,usize,*const u64,usize)->u64;
+    let dot: Dot = unsafe { std::mem::transmute(jit.fn_ptr("dot").unwrap()) };
+    for n in 0..=99 {
+        let src: Vec<_> = (0..=n as u64).map(|i| i.wrapping_mul(0xfeedabcd00000001)).collect();
+        let expected = src[..n].iter().zip(&src[1..]).fold(19u64, |a,(x,y)| a.wrapping_add(x.wrapping_mul(*y)));
+        assert_eq!(unsafe { dot(src[1..].as_ptr(),n,src.as_ptr(),n+1) }, expected);
+        #[cfg(target_os="linux")]
+        {
+            type Map = unsafe extern "C" fn(*mut u64,usize,*const u64,usize,u64,u64);
+            let map: Map = unsafe { std::mem::transmute(jit.fn_ptr("map-two").unwrap()) };
+            for (dst, input) in [(0,0),(0,1),(1,0)] {
+                let mut actual=src.clone();
+                let mut checked=src.clone();
+                let factor=0xfeed00000005;
+                for i in 0..n { checked[dst+i]=checked[input+i].wrapping_mul(factor).wrapping_add(9); }
+                let ptr=actual.as_mut_ptr();
+                unsafe { map(ptr.add(dst),n,ptr.add(input),n,factor,9) };
+                assert_eq!(actual,checked,"dst={dst} src={input} len={n}");
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn integer_packets_preserve_each_width_comparisons_shifts_and_runtime_seeds() {
+    let ssa = compile_to_ssa(
+        r#"
+        (defn high ((xs (ReadSlice U8)) (seed U8)) U8
+          (loop ((i 0usize) (a seed))
+            (if (< i (length xs))
+                (let ((v (ref xs i)))
+                  (recur (+ i 1) (+ a (if (>= v 128u8) (* v v) (shl v 3u32))))) a)))
+        (defn signed ((xs (ReadSlice I16)) (seed I16)) I16
+          (loop ((i 0usize) (a seed))
+            (if (< i (length xs))
+                (let ((v (ref xs i))) (recur (+ i 1) (bit-xor a (shr v 3u32)))) a)))
+        (defn product ((xs (ReadSlice U32)) (seed U32)) U32
+          (loop ((i 0usize) (a seed))
+            (if (< i (length xs)) (recur (+ i 1) (* a (bit-or (ref xs i) 1u32))) a)))
+        (defn octets ((xs (ReadSlice U8))) U8
+          (loop ((i (length xs)) (a 17u8))
+            (if (> i 0usize) (let ((j (- i 1))) (recur j (* a (bit-or (ref xs j) 1u8)))) a)))
+        (defn multiply ((xs (ReadSlice U64)) (seed U64)) U64
+          (loop ((i 0usize) (a seed))
+            (if (< i (length xs)) (recur (+ i 1) (* a (bit-or (ref xs i) 1u64))) a)))
+    "#,
+    );
+    let jit = JitModule::compile(&ssa).unwrap();
+    for f in &ssa.functions {
+        assert!(
+            matches!(
+                f.vector_idioms.as_slice(),
+                [flisp_ir::LoopVectorIdiom::VectorLoop { .. }]
+            ),
+            "{}: {:?}",
+            f.name,
+            f.vector_idioms
+        );
+    }
+    let high: unsafe extern "C" fn(*const u8, usize, u64) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("high").unwrap()) };
+    let signed: unsafe extern "C" fn(*const i16, usize, i64) -> i64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("signed").unwrap()) };
+    let product: unsafe extern "C" fn(*const u32, usize, u64) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("product").unwrap()) };
+    let octets: unsafe extern "C" fn(*const u8, usize) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("octets").unwrap()) };
+    let multiply: unsafe extern "C" fn(*const u64, usize, u64) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("multiply").unwrap()) };
+    let words: Vec<_> = (1..=196u64)
+        .map(|i| i.wrapping_mul(0x9e3779b97f4a7c15))
+        .collect();
+    let bytes: Vec<_> = words.iter().map(|&v| v as u8).collect();
+    let shorts: Vec<_> = words.iter().map(|&v| v as i16).collect();
+    let ints: Vec<_> = words.iter().map(|&v| v as u32).collect();
+    for n in 0..=193 {
+        let x = &bytes[1..][..n];
+        let a = x.iter().fold(211u8, |a, &v| {
+            a.wrapping_add(if v >= 128 { v.wrapping_mul(v) } else { v << 3 })
+        });
+        assert_eq!(
+            unsafe { high(x.as_ptr(), n, 211) },
+            u64::from(a),
+            "U8 len={n}"
+        );
+        let b = shorts[..n].iter().fold(-99i16, |a, &v| a ^ (v >> 3));
+        assert_eq!(
+            unsafe { signed(shorts.as_ptr(), n, -99) },
+            i64::from(b),
+            "I16 len={n}"
+        );
+        let product32 = ints[..n]
+            .iter()
+            .fold(0xf0000007u32, |a, &v| a.wrapping_mul(v | 1));
+        assert_eq!(
+            unsafe { product(ints.as_ptr(), n, 0xf0000007) },
+            u64::from(product32),
+            "U32 len={n}"
+        );
+        let product8 = x.iter().fold(17u8, |a, &v| a.wrapping_mul(v | 1));
+        assert_eq!(
+            unsafe { octets(x.as_ptr(), n) },
+            u64::from(product8),
+            "U8 product len={n}"
+        );
+        let product64 = words[..n].iter().fold(19u64, |a, &v| a.wrapping_mul(v | 1));
+        assert_eq!(
+            unsafe { multiply(words.as_ptr(), n, 19) },
+            product64,
+            "U64 len={n}"
+        );
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn vector_region_preserves_surrounding_computation_and_scalar_live_ins() {
+    let ssa = compile_to_ssa(
+        r#"
+        (defn combined ((xs (ReadSlice U64)) (offset U64)) U64
+          (let ((sum (loop ((i 0usize) (a (+ offset 3u64)))
+                       (if (< i (length xs))
+                           (recur (+ i 1) (+ a (bit-xor (ref xs i) offset))) a))))
+            (bit-xor (* sum 5u64) offset)))
+    "#,
+    );
+    let f = ssa.functions.iter().find(|f| f.name == "combined").unwrap();
+    assert!(
+        matches!(
+            f.vector_idioms.as_slice(),
+            [flisp_ir::LoopVectorIdiom::LoopRegion { .. }]
+        ),
+        "{f:#?}"
+    );
+    let jit = JitModule::compile(&ssa).unwrap();
+    let run: unsafe extern "C" fn(*const u64, usize, u64) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("combined").unwrap()) };
+    let xs: Vec<_> = (0..129u64)
+        .map(|i| i.wrapping_mul(0x1234567800000083))
+        .collect();
+    for n in 0..=xs.len() {
+        for p in [0u64, 19, u64::MAX] {
+            let sum = xs[..n]
+                .iter()
+                .fold(p.wrapping_add(3), |a, &v| a.wrapping_add(v ^ p));
+            assert_eq!(
+                unsafe { run(xs.as_ptr(), n, p) },
+                sum.wrapping_mul(5) ^ p,
+                "len={n}"
+            );
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn map_packets_follow_source_order_and_strict_ieee_rounding() {
+    let ssa = compile_to_ssa(
+        r#"
+        (defn small ((xs (Slice U8))) Unit
+          (loop ((i 0usize))
+            (if (< i (length xs)) (begin (set! xs i (bit-xor (shr (ref xs i) 2u32) 173u8)) (recur (+ i 1))) ())))
+        (defn backward ((dst (Slice U16)) (src (ReadSlice U16))) Unit
+          (loop ((i (length src)))
+            (if (> i 0usize)
+                (let ((j (- i 1usize))) (set! dst j (* (ref src j) 29u16)) (recur j)) ())))
+        (defn scale ((xs (Slice F32))) Unit
+          (loop ((i 0usize))
+            (if (< i (length xs))
+                (begin (set! xs i (- (* (ref xs i) 1.0000001f32) 1.0f32)) (recur (+ i 1))) ())))
+        (defn div ((dst (Slice F64)) (src (ReadSlice F64))) Unit
+          (loop ((i 0usize))
+            (if (< i (length src))
+                (begin (set! dst i (/ (fneg (ref src i)) 3.0f64)) (recur (+ i 1))) ())))
+        (defn ordered ((xs (ReadSlice F64))) F64
+          (loop ((i 0usize) (a 0.0f64))
+            (if (< i (length xs)) (recur (+ i 1) (+ a (ref xs i))) a)))
+    "#,
+    );
+    for f in &ssa.functions {
+        if f.name == "ordered" {
+            assert!(f.vector_idioms.is_empty());
+        } else {
+            assert!(
+                matches!(
+                    f.vector_idioms.as_slice(),
+                    [flisp_ir::LoopVectorIdiom::VectorLoop { .. }]
+                ),
+                "{}: {:?}",
+                f.name,
+                f.vector_idioms
+            );
+        }
+    }
+    let jit = JitModule::compile(&ssa).unwrap();
+    let small: unsafe extern "C" fn(*mut u8, usize) =
+        unsafe { std::mem::transmute(jit.fn_ptr("small").unwrap()) };
+    let backward: unsafe extern "C" fn(*mut u16, usize, *const u16, usize) =
+        unsafe { std::mem::transmute(jit.fn_ptr("backward").unwrap()) };
+    let scale: unsafe extern "C" fn(*mut f32, usize) =
+        unsafe { std::mem::transmute(jit.fn_ptr("scale").unwrap()) };
+    let div: unsafe extern "C" fn(*mut f64, usize, *const f64, usize) =
+        unsafe { std::mem::transmute(jit.fn_ptr("div").unwrap()) };
+    let ordered: unsafe extern "C" fn(*const f64, usize) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("ordered").unwrap()) };
+    let cancellation = [1e20, 1.0, -1e20, 1.0, 1e20, 1.0, -1e20, 1.0];
+    assert_eq!(
+        f64::from_bits(unsafe { ordered(cancellation.as_ptr(), cancellation.len()) }),
+        1.0
+    );
+    for n in 0..=130 {
+        let mut xs: Vec<u8> = (0..n + 2).map(|i| (i * 71) as u8).collect();
+        let mut check = xs.clone();
+        for v in &mut check[1..=n] {
+            *v = (*v >> 2) ^ 173;
+        }
+        unsafe { small(xs.as_mut_ptr().add(1), n) };
+        assert_eq!(xs, check);
+        for (dst, src) in [(0, 0), (1, 0), (0, 1), (n + 1, 0)] {
+            let mut xs: Vec<u16> = (0..2 * n + 2).map(|i| (i * 511 + 77) as u16).collect();
+            let mut check = xs.clone();
+            for i in (0..n).rev() {
+                check[i + dst] = check[i + src].wrapping_mul(29);
+            }
+            let p = xs.as_mut_ptr();
+            unsafe { backward(p.add(dst), n, p.add(src), n) };
+            assert_eq!(xs, check, "reverse len={n} dst={dst}");
+        }
+        let mut ys: Vec<f32> = [
+            f32::from_bits(0x3f7ffffe),
+            -1.0,
+            -0.0,
+            1e-36,
+            f32::INFINITY,
+            0.7,
+        ]
+        .into_iter()
+        .cycle()
+        .take(n + 2)
+        .collect();
+        let mut check = ys.clone();
+        for v in &mut check[1..=n] {
+            *v = *v * 1.0000001f32 - 1.0f32;
+        }
+        unsafe { scale(ys.as_mut_ptr().add(1), n) };
+        assert!(
+            ys.iter()
+                .zip(check)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "float len={n}"
+        );
+        let src: Vec<f64> = [-0.0, 0.0, 1.5, -2.0, f64::INFINITY, f64::MIN_POSITIVE]
+            .into_iter()
+            .cycle()
+            .take(n)
+            .collect();
+        for offset in 0..4 {
+            let mut dst = vec![71.0; n + 4];
+            unsafe { div(dst.as_mut_ptr().add(offset), n, src.as_ptr(), n) };
+            for (i, x) in dst.iter().enumerate() {
+                let want = if (offset..offset + n).contains(&i) {
+                    -src[i - offset] / 3.0
+                } else {
+                    71.0
+                };
+                assert_eq!(
+                    x.to_bits(),
+                    want.to_bits(),
+                    "double len={n} offset={offset}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn byte_count_widens_before_lane_overflow_and_adds_seed_once() {
+    let jit = JitModule::compile(&compile_to_ssa(r#"
+        (defn count-byte ((xs (ReadSlice U8)) (needle U8)) U64
+          (let ((n (length xs)))
+            (loop ((i 0usize) (cnt 18446744073709551610u64))
+              (if (< i n)
+                  (recur (+ i 1usize) (if (= (ref xs i) needle) (+ cnt 1u64) cnt))
+                  cnt))))
+    "#)).unwrap();
+    let mixed: Vec<_> = (0..33_024).map(|i| (i % 5) as u8).collect();
+    for start in 0..32 {
+        for n in [127, 128, 129, 158, 159, 160, 255, 256, 257, 16_256, 16_287, 32_513] {
+            let xs = &mixed[start..start + n];
+            let expected = xs.iter().filter(|&&x| x == 3).count() as u64;
+            let count = unsafe { jit.call_slice_u8_u8_to_u64("count-byte", xs, 3) };
+            assert_eq!(count, Some(expected.wrapping_sub(6)), "offset={start} len={n}");
+        }
+    }
+    let data = vec![255u8; 33_024];
+    for len in (0..=257).chain(16_255..=16_385).chain([32_511, 32_512, 32_513, 32_927]) {
+        let xs = &data[13..13 + len];
+        for (needle, count) in [(255, len), (0, 0)] {
+            let actual = unsafe { jit.call_slice_u8_u8_to_u64("count-byte", xs, needle) };
+            assert_eq!(actual, Some((u64::MAX - 5).wrapping_add(count as u64)), "len={len}, byte={needle}");
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn byte_find_returns_first_match_across_alignment_and_tail_overlaps() {
+    let jit = JitModule::compile(&compile_to_ssa(r#"
+        (defn find-byte ((xs (ReadSlice U8)) (needle U8)) I64
+          (let ((n (length xs)))
+            (loop ((i 0usize))
+              (if (< i n)
+                  (if (= (ref xs i) needle) (as-i64 i) (recur (+ i 1usize)))
+                  -7))))
+        (defn find-ff ((xs (ReadSlice U8))) USize
+          (let ((n (length xs)))
+            (loop ((i 0usize))
+              (if (< i n)
+                  (if (= (ref xs i) 255u8) i (recur (+ i 1usize)))
+                  n))))
+    "#)).unwrap();
+    let mut data = [255u8; 512];
+    let check = |xs: &[u8], first: Option<usize>| {
+        let runtime = unsafe { jit.call_slice_u8_u8_to_u64("find-byte", xs, 255).unwrap() };
+        let constant = unsafe { jit.call_slice_u8_to_u64("find-ff", xs).unwrap() };
+        assert_eq!(runtime as i64, first.map_or(-7, |i| i as i64), "len={}", xs.len());
+        assert_eq!(constant as usize, first.unwrap_or(xs.len()), "len={}", xs.len());
+    };
+    for start in 1..=32 {
+        for len in (0..=161).chain([255, 256, 257, 383, 384, 385]) {
+            let xs = &mut data[start..start + len];
+            xs.fill(0);
+            check(xs, None);
+            if let Some(last) = xs.last_mut() {
+                *last = 255;
+                check(xs, Some(len - 1));
+            }
+        }
+        let xs = &mut data[start..start + 385];
+        xs.fill(0);
+        for i in (0..xs.len()).rev() {
+            xs[i] = 255;
+            check(xs, Some(i));
+        }
+    }
+}
+
 #[test]
 fn native_x86_64_jit_executes_sum_u64_reference_kernel() {
     let src = r#"
@@ -194,7 +617,7 @@ fn affine_reduction_preserves_wrapping_and_scalar_tail() {
         });
         assert_eq!(unsafe { jit.call_slice_u64_to_u64("affine", input) }, Some(expected), "len={len}");
     }
-    assert!(jit.machine_code().windows(3).any(|opcode| opcode == [0x66, 0x0f, 0xd4]), "expected packed qword ADD");
+    assert_packed_kernel(&ssa, &jit, 0xd4);
 }
 
 #[test]
@@ -510,7 +933,7 @@ fn linker_patches_aarch64_calls_without_overwriting_the_opcode() {
 }
 
 #[test]
-fn native_x86_64_sse2_byte_count_all_boundary_lengths_and_runtime_needle() {
+fn native_x86_64_byte_count_all_boundary_lengths_and_runtime_needle() {
     let src = r#"
         (defn count-lf ((buf (ReadSlice U8))) U64
           (let ((n (length buf)))
@@ -528,7 +951,7 @@ fn native_x86_64_sse2_byte_count_all_boundary_lengths_and_runtime_needle() {
     "#;
     let ssa = compile_to_ssa(src);
     let jit = JitModule::compile(&ssa).expect("JIT failed");
-    assert!(jit.machine_code().windows(3).any(|opcode| opcode == [0x66, 0x0f, 0xf6]), "expected packed byte SAD");
+    assert_packed_kernel(&ssa, &jit, 0xf6);
 
     // Test every critical boundary: 0, <16, 16, 31, 32, 33, 4064 (chunk boundary!), 4065, 10000
     for len in [0usize, 1, 7, 15, 16, 31, 32, 33, 63, 64, 4063, 4064, 4065, 8192, 10_000] {
@@ -574,7 +997,7 @@ fn packed_affine_transforms_preserve_forward_and_backward_alias_order() {
     "#;
     let ssa = compile_to_ssa(source);
     let jit = JitModule::compile(&ssa).unwrap();
-    assert!(jit.machine_code().windows(3).any(|op| op == [0x66, 0x0f, 0xd4]), "expected packed qword addition");
+    assert_packed_kernel(&ssa, &jit, 0xd4);
     let hosted_code = |frames| JitModule::compile_runtime_image(
         &ssa, Default::default(), &mut flisp_ir::NativeTypeTags::default(),
         flisp_codegen::RuntimeInstrumentation { frames, ..Default::default() },
@@ -618,6 +1041,161 @@ fn native_x86_64_sum_u64_edge_lengths_and_nonzero_init() {
         let expected: u64 = 100 + data.iter().sum::<u64>();
         let got = unsafe { jit.call_slice_u64_to_u64("sum-plus-100", &data).unwrap() };
         assert_eq!(got, expected, "sum-plus-100 len={len}");
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn unsigned_constant_division_matches_rust_without_hardware_div() {
+    use std::fmt::Write;
+
+    let hardware_div = |b: &[u8]| matches!(b, [0x48 | 0x49, 0xf7, 0xf0..=0xf7]);
+    for (ty, bits) in [("U8", 8), ("U16", 16), ("U32", 32), ("U64", 64), ("USize", 64)] {
+        let max = u64::MAX >> (64 - bits);
+        let high = (max >> 1) + 1;
+        let divisors = [
+            1, 2, 3, 5, 7, 14, 31, 63, 127, 255, 1025, 0x8000_0001, 0x1_0000_0001,
+            high - 1, high, high + 1, max - 1, max,
+        ];
+        let divisors = divisors.into_iter().filter(|&d| d <= max).enumerate();
+        let suffix = ty.to_ascii_lowercase();
+        let mut src = String::new();
+        for (i, d) in divisors.clone() {
+            writeln!(src, "(defn q{i} ((x {ty})) {ty} (/ x {d}{suffix}))").unwrap();
+            writeln!(src, "(defn r{i} ((x {ty})) {ty} (% x {d}{suffix}))").unwrap();
+        }
+        let jit = JitModule::compile(&compile_to_ssa(&src)).unwrap();
+        let code = jit.machine_code();
+        assert!(!code.windows(3).any(hardware_div), "{ty}");
+        if bits == 64 {
+            assert!(code.windows(3).any(|b| matches!(b, [0x48 | 0x49, 0xf7, 0xe0..=0xe7])));
+        }
+        for (i, d) in divisors {
+            let run = |name: &str| -> unsafe extern "C" fn(u64) -> u64 {
+                unsafe { std::mem::transmute(jit.fn_ptr(name).unwrap()) }
+            };
+            let quotient = run(&format!("q{i}"));
+            let remainder = run(&format!("r{i}"));
+            let last = max - max % d;
+            let edges = [0, 1, d - 1, d, d.saturating_add(1), high - 1, high, high + 1, last - 1, last, max - 1, max];
+            let spread = (0..=255u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15) & max);
+            for n in edges.into_iter().chain(spread).filter(|&n| n <= max) {
+                let actual = unsafe { (quotient(n), remainder(n)) };
+                assert_eq!(actual, (n / d, n % d), "{ty}: {n} / {d}");
+            }
+        }
+    }
+    let dynamic = JitModule::compile(&compile_to_ssa("(defn residue ((x U64) (d U64)) U64 (% x d))")).unwrap();
+    assert!(dynamic.machine_code().windows(3).any(hardware_div));
+    assert_eq!(unsafe { dynamic.call_2_u64("residue", u64::MAX, 31) }, Some(u64::MAX % 31));
+    for op in ["/", "%"] {
+        let zero = compile_to_ssa(&format!("(defn checked ((x U64)) U64 ({op} x 0u64))"));
+        assert!(JitModule::compile(&zero).unwrap().machine_code().contains(&0xcc));
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn unsigned_constant_division_preserves_live_inputs_and_signed_fallback() {
+    let jit = JitModule::compile(&compile_to_ssa(r#"
+        (defn mixed ((x U64) (y U64) (z U64)) U64
+          (+ (% x 31u64) (+ (/ y 3u64) (+ (% z 1025u64) (+ x (+ y z))))))
+        (defn signed ((x I64)) I64 (+ (/ x -7) (% x -7)))
+    "#)).unwrap();
+    let mixed: unsafe extern "C" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("mixed").unwrap()) };
+    for (x, y, z) in [(31, 9, 1024), (u64::MAX, u64::MAX - 5, 1 << 63), (0, 1, u64::MAX)] {
+        let expected = (x % 31).wrapping_add(y / 3).wrapping_add(z % 1025)
+            .wrapping_add(x).wrapping_add(y).wrapping_add(z);
+        assert_eq!(unsafe { mixed(x, y, z) }, expected);
+    }
+    for n in [i64::MIN, -8, 0, 9, i64::MAX] {
+        assert_eq!(unsafe { jit.call_1_i64("signed", n) }, Some(n / -7 + n % -7));
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn constant_remainder_conditions_preserve_the_full_unsigned_domain() {
+    for divisor in [3, 6, 7, 30, 1025, 3 << 60, (1 << 63) + 1, u64::MAX - 1, u64::MAX] {
+        for r in [0, 1, divisor / 2, divisor - 1] {
+            let ssa = compile_to_ssa(&format!(r#"
+                (defn eq ((x U64)) U64 (if (= (% x {divisor}u64) {r}u64) 5u64 8u64))
+                (defn ne ((x U64)) Bool (!= (% x {divisor}u64) {r}u64))
+            "#));
+            let jit = JitModule::compile(&ssa).unwrap();
+            let ne: unsafe extern "C" fn(u64) -> u64 = unsafe { std::mem::transmute(jit.fn_ptr("ne").unwrap()) };
+            let last = (u64::MAX - r) / divisor * divisor + r;
+            let edges = [0, r.wrapping_sub(1), r, r + 1, divisor, u64::MAX, last, last.wrapping_add(1), last.wrapping_sub(1)];
+            for n in edges.into_iter().chain((0..256u64).map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))) {
+                let matches = n % divisor == r;
+                assert_eq!(unsafe { jit.call_1_i64("eq", n as i64) }, Some(if matches { 5 } else { 8 }), "{n} % {divisor} == {r}");
+                assert_eq!(unsafe { ne(n) }, u64::from(!matches), "{n} % {divisor} != {r}");
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn scalar_flags_preserve_operand_order_and_wrapping_values() {
+    let select = compile_to_ssa(r#"
+        (defn min-signed ((x I64) (y I64)) I64 (if (<= x y) x y))
+        (defn max-unsigned ((x U64) (y U64)) U64 (if (> x y) x y))
+        (defn byte ((x U64)) U64
+          (let ((b (as-u8 x))) (as-u64 (if (< (- b 65u8) 26u8) (+ b 32u8) b))))
+    "#);
+    let jit = JitModule::compile(&select).unwrap();
+    let code = jit.machine_code();
+    assert!(code.windows(2).any(|b| matches!(b, [0x0f, 0x4e | 0x4f])));
+    assert!(code.windows(2).any(|b| matches!(b, [0x0f, 0x46 | 0x47])));
+    assert!(!code.windows(2).any(|b| matches!(b, [0x0f, 0x90..=0x9f])));
+    for x in 0..=255u64 {
+        assert_eq!(unsafe { jit.call_1_i64("byte", x as i64) }, Some((x as u8).to_ascii_lowercase() as i64));
+    }
+    let predicates = JitModule::compile(&compile_to_ssa(r#"
+        (defn classify ((a I64) (b I64)) I64
+          (if (and (< a 128) (>= b -128))
+              (if (or (= a b) (> b 4294967296)) (+ a b) (- a b))
+              (if (!= a 0) 0 1)))
+        (defn flags ((a I64) (b I64)) I64
+          (let ((p (< a b))) (+ (if p 1 0) (if p b a))))
+    "#)).unwrap();
+    let values = [i64::MIN, -129, -128, -1, 0, 1, 127, 128, 1 << 32, (1 << 32) + 1, i64::MAX];
+    for a in values {
+        for b in values {
+            let expected = if a < 128 && b >= -128 {
+                if a == b || b > 1 << 32 { a.wrapping_add(b) } else { a.wrapping_sub(b) }
+            } else {
+                i64::from(a == 0)
+            };
+            unsafe {
+                assert_eq!(jit.call_2_i64("min-signed", a, b), Some(a.min(b)));
+                assert_eq!(jit.call_2_u64("max-unsigned", a as u64, b as u64), Some((a as u64).max(b as u64)));
+                assert_eq!(predicates.call_2_i64("classify", a, b), Some(expected), "{a}, {b}");
+                assert_eq!(predicates.call_2_i64("flags", a, b), Some(a.max(b).wrapping_add(i64::from(a < b))));
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", any(windows, target_os = "linux")))]
+#[test]
+fn indexed_byte_stores_use_the_low_byte_and_preserve_adjacent_elements() {
+    let jit = JitModule::compile(&compile_to_ssa(r#"
+        (defn update ((xs (Slice U8)) (i USize) (v U8)) U8
+          (set! xs i v)
+          (ref xs i))
+    "#)).unwrap();
+    let update: unsafe extern "C" fn(*mut u8, usize, usize, u64) -> u64 =
+        unsafe { std::mem::transmute(jit.fn_ptr("update").unwrap()) };
+    for i in 0..9 {
+        let mut bytes = [0x93; 9];
+        let v = 0xf1 - i as u8;
+        let mut expected = bytes;
+        expected[i] = v;
+        assert_eq!(unsafe { update(bytes.as_mut_ptr(), bytes.len(), i, u64::from(v)) }, u64::from(v));
+        assert_eq!(bytes, expected);
     }
 }
 

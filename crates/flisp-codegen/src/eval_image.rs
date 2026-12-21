@@ -155,6 +155,10 @@ fn build_x86_64_fljx(
     }
 
     let mut code = compiled.code;
+    for site in compiled.cpu_fixups {
+        let flag = i64::from(crate::x86_64::cpu::FLJX_CPU_OFFSET) - 32;
+        crate::x86_64::cpu::patch_cpu_load(&mut code, site, flag)?;
+    }
     code.resize(code.len().next_multiple_of(16), 0x90);
 
     let (arg0, arg1) = match cc {

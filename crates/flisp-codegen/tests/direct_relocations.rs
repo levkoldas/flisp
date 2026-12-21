@@ -116,6 +116,54 @@ fn split_slice_length_survives_register_stack_boundaries_and_widening_tail_calls
 }
 
 #[test]
+fn split_length_does_not_span_a_call_on_the_other_branch() {
+    let mut ssa = module(Type::ReadSlice(Box::new(Type::Int(IntWidth::U64))));
+    let [caller, callee] = ssa.functions.as_mut_slice() else { unreachable!() };
+    let word = Type::Int(IntWidth::USize);
+    let inst = |value, ty, op| SsaInst {
+        result: ValueId(value), ty, op, effect: EffectSet::PURE, origin: OriginId::DUMMY,
+    };
+    caller.ret_ty = word.clone();
+    caller.next_value = 5;
+    caller.blocks = vec![
+        BasicBlock {
+            id: BlockId(0), params: vec![],
+            insts: vec![
+                inst(1, word.clone(), InstOp::SliceLen(ValueId(0))),
+                inst(2, word.clone(), InstOp::Const(SsaConst::UInt(0, IntWidth::USize))),
+                inst(3, Type::Bool, InstOp::Intrinsic {
+                    op: flisp_ir::Intrinsic::Ne, args: vec![ValueId(1), ValueId(2)],
+                }),
+            ],
+            term: Terminator::Branch {
+                cond: ValueId(3), then_bb: BlockId(1), then_args: vec![],
+                else_bb: BlockId(2), else_args: vec![],
+            },
+        },
+        BasicBlock {
+            id: BlockId(1), params: vec![], insts: vec![], term: Terminator::Return(ValueId(1)),
+        },
+        BasicBlock {
+            id: BlockId(2), params: vec![],
+            insts: vec![inst(4, word.clone(), InstOp::CallDirect { func: CALLEE, args: vec![] })],
+            term: Terminator::Return(ValueId(4)),
+        },
+    ];
+    callee.params.clear();
+    callee.param_names.clear();
+    callee.ret_ty = word.clone();
+    callee.blocks[0].insts[0] = inst(1, word, InstOp::Const(SsaConst::UInt(42, IntWidth::USize)));
+    let mut arm = Aarch64Codegen::new();
+    arm.collect_assembly_listing();
+    let asm = arm.compile_module(&ssa).asm_listing;
+    assert!(!asm.contains("sub sp, sp"), "unexpected spill or callee save:\n{asm}");
+    let jit = JitModule::compile(&ssa).unwrap();
+    for (input, expected) in [(&[][..], 42), (&[1, 2, 3][..], 3)] {
+        assert_eq!(unsafe { jit.call_slice_u64_to_u64("f0", input) }, Some(expected));
+    }
+}
+
+#[test]
 fn arm_relocation_is_the_branch_word_and_preserves_link_bit() {
     let module = module(Type::Int(IntWidth::I64));
     let mut cg = Aarch64Codegen::new();

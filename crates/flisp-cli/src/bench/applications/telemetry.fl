@@ -1,0 +1,57 @@
+(import std::codecs (hex-decode-range))
+(import std::string (string-range-digits->i64 string-range-find-ascii string-range-to-lower))
+
+(record Reading (id U64) (sensor String) (payload (Buffer U8)))
+
+(defn decode-fields ((line String) (first USize) (id I64)) Reading
+  (let ((end (string-byte-len line)) (sensor (+ first 1usize)))
+    (loop ((i sensor) (second end))
+      (cond
+        ((>= i end)
+         (if (= second end) (raise "TelemetryError: missing separator") ())
+         (make-Reading (as-u64 (if (< id 0) (string-range-digits->i64 line 0usize first) id))
+                       (string-range-to-lower line sensor second)
+                       (hex-decode-range line (+ second 1usize) end)))
+        ((!= (string-byte-at line i) 124u8) (recur (+ i 1usize) second))
+        ((= second end) (recur (+ i 1usize) i))
+        (else (raise "TelemetryError: extra separator"))))))
+
+(defn decode ((line String)) Reading
+  (let ((end (string-byte-len line)))
+    (loop ((i 0usize) (id 0))
+      (if (= i end) (raise "TelemetryError: missing separator")
+          (let* ((b (string-byte-at line i)) (digit (- b 48u8)))
+            (cond
+              ((and (< digit 10u8) (< i 18usize))
+               (recur (+ i 1usize) (+ (* id 10) (as-i64 digit))))
+              ((and (= b 124u8) (!= i 0usize)) (decode-fields line i id))
+              (else (decode-fields line (string-range-find-ascii line 0usize end 124u8) -1))))))))
+
+(defn summarize ((row Reading) (digest U64)) U64
+  (let* ((name (Reading-sensor row))
+         (payload (Reading-payload row))
+         (key (loop ((i 0usize) (acc (mix digest (Reading-id row))))
+                (if (= i (string-byte-len name)) acc
+                    (recur (+ i 1) (mix acc (as-u64 (string-byte-at name i))))))))
+    (loop ((i 0usize) (acc key))
+      (if (= i (buffer-length payload)) acc
+          (recur (+ i 1) (mix acc (as-u64 (buffer-ref payload i))))))))
+
+(defn workload ((n USize)) U64
+  (let ((batch (the (Buffer Reading) (make-zeroed-buffer 64usize)))
+        (boiler "|Boiler-A|010020FDFEff")
+        (infrared "|InfraRed|0912ae82C02104B0"))
+    (loop ((i 0usize) (used 0usize) (digest 0u64))
+      (if (= i n) digest
+          (let* ((suffix (if (= (% i 3usize) 0usize) boiler infrared))
+                 (row (decode (string-concat (i64->string (as-i64 i)) suffix)))
+                 (end (+ used 1)))
+            (buffer-set! batch used row)
+            (if (or (= end 64usize) (= (+ i 1) n))
+                (begin
+                  (if (= (+ i 1) n) (checkpoint) ())
+                  (recur (+ i 1) 0usize
+                    (loop ((j 0usize) (acc digest))
+                      (if (= j end) acc
+                          (recur (+ j 1) (summarize (buffer-ref batch j) acc))))))
+                (recur (+ i 1) end digest)))))))

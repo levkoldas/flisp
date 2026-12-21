@@ -48,60 +48,70 @@ pub(crate) fn inline_ssa_with_origins(
     if adj.iter().all(Vec::is_empty) {
         return 0;
     }
-    let mut is_recursive = vec![false; n];
+    let mut candidate = vec![false; n];
+    for &callee in adj.iter().flatten() {
+        candidate[callee] = true;
+    }
     flisp_common::graph::for_each_component(&adj, |members| {
         if members.len() > 1 || adj[members[0]].contains(&members[0]) {
             for &member in members {
-                is_recursive[member] = true;
+                candidate[member] = false;
             }
         }
     });
 
     let func_ret_tys: Vec<flisp_ir::Type> = module.functions.iter().map(|f| f.ret_ty.clone()).collect();
+    const MIN_INLINE_COST: usize = 8;
     let mut total_inlined = 0usize;
     // Run up to 2 rounds so bottom-up transitive inlining catches A -> B -> C
     for _round in 0..2 {
         let mut round_inlined = 0usize;
-        let snapshots: Vec<_> = module.functions.iter().map(|f| f.has_body().then(|| f.clone())).collect();
-        // Precompute callee eligibility (including DomTree + natural loops) ONCE per round!
-        let eligible_callee: Vec<bool> = (0..n)
-            .map(|ti| {
-                let Some(callee) = snapshots[ti].as_ref() else { return false };
-                if is_recursive[ti]
-                    || callee.entry_conv != EntryConvention::TypedNative
-                    || callee.blocks.len() > 8
-                {
-                    return false;
+        let costs: Vec<_> = module.functions.iter().enumerate().map(|(ti, callee)| {
+            if !candidate[ti] || callee.entry_conv != EntryConvention::TypedNative
+                || !callee.effects.allows_native_entry() || callee.blocks.len() > 8
+            {
+                return None;
+            }
+            let mut instructions = callee.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
+            if instructions > max_callee_insts {
+                return None;
+            }
+            if callee.blocks.len() > 1 && callee.effects.contains(flisp_common::Effect::Alloc) {
+                for inst in callee.blocks.iter().flat_map(|b| &b.insts) {
+                    if matches!(inst.op, InstOp::Intrinsic {
+                        op: flisp_ir::Intrinsic::SliceCopy | flisp_ir::Intrinsic::SliceFill, ..
+                    }) {
+                        instructions += MIN_INLINE_COST - 1;
+                        if instructions > max_callee_insts { return None; }
+                    }
                 }
-                let has_slice_param = callee
-                    .params
-                    .iter()
-                    .any(|(_, t)| matches!(t, flisp_ir::Type::Slice(_) | flisp_ir::Type::ReadSlice(_)));
-                if has_slice_param
-                    && !flisp_ir::find_natural_loops(callee, &flisp_ir::DomTree::compute(callee)).is_empty()
-                {
-                    return false;
-                }
-                callee.blocks.iter().map(|b| b.insts.len()).sum::<usize>() <= max_callee_insts
-            })
-            .collect();
+            }
+            let string_scan = callee.params.len() <= 2 && matches!(callee.ret_ty, flisp_ir::Type::Int(_))
+                && matches!(callee.params.first(), Some((_, flisp_ir::Type::String)))
+                && callee.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, InstOp::SliceDataPtr { slice, .. }
+                    if slice == callee.params[0].0));
+            let avoid_loop = string_scan || callee.params.iter().any(|(_, t)| matches!(t, flisp_ir::Type::Slice(_) | flisp_ir::Type::ReadSlice(_)))
+                || (callee.effects.contains(flisp_common::Effect::Alloc) && !checked_writer(callee));
+            if avoid_loop && callee.blocks.len() > 1
+                && !flisp_ir::find_natural_loops(callee, &flisp_ir::DomTree::compute(callee)).is_empty()
+            {
+                return None;
+            }
+            Some((instructions + callee.blocks.len()).max(MIN_INLINE_COST))
+        }).collect();
 
+        if costs.iter().all(Option::is_none) {
+            break;
+        }
+        let snapshots: Vec<_> = module.functions.iter().zip(&costs)
+            .map(|(f, cost)| cost.map(|_| f.clone())).collect();
         for fi in 0..n {
-            if snapshots[fi].is_none() {
+            if !module.functions[fi].has_body() {
                 continue;
             }
-            // Find eligible `CallDirect` sites in function `fi`
-            let mut inlined_here = 0usize;
-            loop {
-                if inlined_here >= 8 {
-                    break;
-                }
-                let call_site = find_inline_candidate(
-                    &module.functions[fi],
-                    &snapshots,
-                    &eligible_callee,
-                    fi,
-                );
+            let mut remaining = max_callee_insts.saturating_mul(8);
+            while remaining >= MIN_INLINE_COST {
+                let call_site = find_inline_candidate(&module.functions[fi], &snapshots, &costs, remaining, fi);
                 let Some((bb_idx, inst_idx, target_fid)) = call_site else {
                     break;
                 };
@@ -114,7 +124,7 @@ pub(crate) fn inline_ssa_with_origins(
                     &func_ret_tys,
                     origins.as_deref_mut(),
                 );
-                inlined_here += 1;
+                remaining -= costs[target_fid.0 as usize].unwrap();
                 round_inlined += 1;
                 total_inlined += 1;
             }
@@ -126,15 +136,34 @@ pub(crate) fn inline_ssa_with_origins(
     total_inlined
 }
 
+fn checked_writer(func: &SsaFunction) -> bool {
+    let mut writes = false;
+    for block in &func.blocks {
+        if matches!(block.term, Terminator::TailCallDirect { .. } | Terminator::TailCallIndirect { .. }) {
+            return false;
+        }
+        for inst in &block.insts {
+            match inst.op {
+                InstOp::CheckedStore { .. } | InstOp::UncheckedStore { .. } => writes = true,
+                InstOp::Intrinsic { op: flisp_ir::Intrinsic::StrByteAt, .. } => {}
+                _ if inst.effect.contains(flisp_common::Effect::Alloc) => return false,
+                _ => {}
+            }
+        }
+    }
+    writes
+}
+
 fn find_inline_candidate(
     caller: &SsaFunction,
     snapshots: &[Option<SsaFunction>],
-    eligible_callee: &[bool],
+    costs: &[Option<usize>],
+    remaining: usize,
     caller_idx: usize,
 ) -> Option<(usize, Option<usize>, FuncId)> {
     let eligible = |fid: FuncId, argc| {
         let ti = fid.0 as usize;
-        if ti == caller_idx || !eligible_callee.get(ti).copied().unwrap_or(false) {
+        if ti == caller_idx || !matches!(costs.get(ti), Some(Some(cost)) if *cost <= remaining) {
             return false;
         }
         snapshots[ti].as_ref().is_some_and(|c| c.params.len() == argc)
@@ -186,7 +215,7 @@ impl InlineOrigins<'_> {
 }
 
 /// Splice the callee into the caller, keeping tail calls in tail position.
-fn inline_at_site(
+pub(crate) fn inline_at_site(
     caller: &mut SsaFunction,
     bb_idx: usize,
     inst_idx: Option<usize>,
@@ -250,33 +279,29 @@ fn inline_at_site(
     }
 
     // 3. Allocate fresh ValueIds for all callee values; map callee params -> call_args!
-    let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
-    let mut callee_val_tys: HashMap<ValueId, flisp_ir::Type> = HashMap::new();
-    for (&(cp, ref cty), &arg_v) in callee.params.iter().zip(call_args.iter()) {
-        val_map.insert(cp, arg_v);
-        if continuation.is_some() {
-            callee_val_tys.insert(cp, cty.clone());
+    let mut val_map = vec![None; callee.next_value as usize];
+    let mut callee_val_tys = HashMap::new();
+    let needs_indirect_types = continuation.is_some()
+        && callee.blocks.iter().any(|bb| matches!(bb.term, Terminator::TailCallIndirect { .. }));
+    let mut bind = |v: ValueId, ty: &flisp_ir::Type, mapped: ValueId| {
+        val_map[v.0 as usize] = Some(mapped);
+        if needs_indirect_types && let flisp_ir::Type::Fn { ret, .. } = ty {
+            callee_val_tys.insert(v, (**ret).clone());
         }
+    };
+    for ((cp, ty), &arg) in callee.params.iter().zip(&call_args) {
+        bind(*cp, ty, arg);
     }
     for &cb in &callee_rpo {
         let cbb = callee.block(cb);
-        for &(bp, ref bty) in &cbb.params {
-            val_map.insert(bp, caller.fresh_value());
-            if continuation.is_some() {
-                callee_val_tys.insert(bp, bty.clone());
-            }
+        for (bp, ty) in &cbb.params {
+            bind(*bp, ty, caller.fresh_value());
         }
         for inst in &cbb.insts {
-            val_map.insert(inst.result, caller.fresh_value());
-            if continuation.is_some() {
-                callee_val_tys.insert(inst.result, inst.ty.clone());
-            }
+            bind(inst.result, &inst.ty, caller.fresh_value());
         }
     }
-
-    let map_v = |v: ValueId, vm: &HashMap<ValueId, ValueId>| -> ValueId {
-        vm.get(&v).copied().unwrap_or(v)
-    };
+    let map_v = |v: ValueId, vm: &[Option<ValueId>]| vm[v.0 as usize].unwrap();
 
     // 4. Populate cloned callee blocks
     for &cb in &callee_rpo {
@@ -384,10 +409,7 @@ fn inline_at_site(
             }
             Terminator::TailCallIndirect { callee: cv, args, origin } => {
                 let cont_bb_id = continuation.expect("non-tail inline site");
-                let target_ret_ty = match callee_val_tys.get(cv) {
-                    Some(flisp_ir::Type::Fn { ret, .. }) => (**ret).clone(),
-                    _ => callee.ret_ty.clone(),
-                };
+                let target_ret_ty = callee_val_tys.get(cv).cloned().unwrap_or_else(|| callee.ret_ty.clone());
                 let tmp = caller.fresh_value();
                 caller.blocks[new_bid.0 as usize].params = new_params;
                 caller.blocks[new_bid.0 as usize].insts = new_insts;
@@ -428,8 +450,8 @@ fn inline_at_site(
     };
 }
 
-fn remap_op(op: &InstOp, vm: &HashMap<ValueId, ValueId>) -> InstOp {
-    let m = |v: &ValueId| vm.get(v).copied().unwrap_or(*v);
+fn remap_op(op: &InstOp, vm: &[Option<ValueId>]) -> InstOp {
+    let m = |v: &ValueId| vm[v.0 as usize].unwrap();
     match op {
         InstOp::Const(c) => InstOp::Const(c.clone()),
         InstOp::Copy(v) => InstOp::Copy(m(v)),

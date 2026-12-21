@@ -21,7 +21,7 @@ struct Kernel {
 
 pub(super) fn run(smoke: bool) -> Result<(), String> {
     let temp = Workspace::temporary("bench")?;
-    let (n, record_count, iterations, pairs) = if smoke { (257, 131, 256, 3) } else { (1_000_003, 250_003, 5, 9) };
+    let (n, record_count, iterations, pairs) = if smoke { (257, 131, 256, 4) } else { (1_000_003, 250_003, 5, 24) };
     let text = 4 * n + 3;
     let words = 2 * n + 3;
     let reductions = [
@@ -80,7 +80,8 @@ pub(super) fn run(smoke: bool) -> Result<(), String> {
     // Liftoff during a sample. Both modules instantiate before the first timer.
     // https://v8.dev/blog/wasm-dynamic-tiering
     cmd.current_dir(&temp.path).args(["--no-liftoff", "-e", RUNNER, "--"])
-        .args([n, text, record_count, iterations, pairs].map(|value| value.to_string()));
+        .args([n, text, record_count, iterations].map(|value| value.to_string()))
+        .arg((0..pairs + 2).map(|i| if super::first_in_pair(i) == 0 { '0' } else { '1' }).collect::<String>());
     for (name, _, src, dst) in transforms {
         cmd.arg(format!("{name}:{src}:{dst}"));
     }
@@ -264,7 +265,8 @@ uint64_t bench_digest(void) {
 const RUNNER: &str = r#"
 const { readFileSync } = require('node:fs');
 const assert = require('node:assert/strict');
-const [n, text, recordCount, iterations, pairs] = process.argv.slice(1, 6).map(Number);
+const [n, text, recordCount, iterations] = process.argv.slice(1, 5).map(Number);
+const order = Array.from(process.argv[5], Number);
 const transforms = process.argv.slice(6).map(arg => {
     const [name, src, dst] = arg.split(':');
     return [name, Number(src), Number(dst)];
@@ -288,8 +290,8 @@ for (let i = 0; i < recordCount; ++i) records += BigInt((i - 11) * (i % 13 + 1))
 const reduce = [['bench_sum', sum], ['bench_pipeline', pipeline], ['bench_clamp', clamp], ['bench_bytes', bytes], ['bench_records', records]];
 const now = process.hrtime.bigint;
 function pair(name, measure) {
-    for (let p = 0; p < pairs; ++p) {
-        for (const i of [p % 2, 1 - p % 2]) {
+    for (const first of order) {
+        for (const i of [first, 1 - first]) {
             const [elapsed, result] = measure(engines[i]);
             console.log(`${name} ${i} ${elapsed} ${u64(result)}`);
         }

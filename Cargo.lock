@@ -23,6 +23,7 @@ version = "0.1.0"
 dependencies = [
  "flisp-common",
  "flisp-expand",
+ "flisp-gc",
  "flisp-ir",
  "flisp-opt",
  "flisp-syntax",

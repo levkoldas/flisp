@@ -4,6 +4,7 @@ use crate::elf::{LINK_START_BYTES, build_elf64_executable_with_bss};
 use crate::linker::{ScalarDataLayout, append_initializers, branch26};
 use crate::runtime_abi::{ConstPoolBase, ModuleConstPool, NativeTrapCode, RuntimeFixup, RuntimeHelper, RuntimeSymbols};
 use crate::trampolines::emit_x86_64_restore;
+use crate::x86_64::cpu;
 use crate::x86_64::{
     CallingConv, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX, RSI, RSP,
     CompiledX86_64, X86_64Codegen, patch_runtime_calls_rel32,
@@ -429,7 +430,7 @@ fn validate_static_function(
                             | NativeJitCompile | NativeJitCall => true,
                             ProcessExit | ArgsCount | ArgsGet | StrEq | Identical | IdentityHash | AnyTypeName | FlushStdout |
                             CellNew | CellGet | CellSet | BufNew | BufNewZeroed | BufAsSlice | BufAsReadSlice |
-                            BufFreeze | FrozenAsReadSlice | SliceSub | ClockMonotonicNs | ClockWallNs | EntropyU64 |
+                            BufFreeze | FrozenAsReadSlice | SliceSub | ReduceOrdered | ReduceFast | ClockMonotonicNs | ClockWallNs | EntropyU64 |
                             GcCollect | GcLiveBytes | StrConcat | StrByteLen | StrByteAt | StrFromBytes |
                             BigAdd | BigSub | BigMul | BigDiv | BigRem | BigNeg | BigPow |
                             BigFromI64 | BigToI64 | BigToString | BigHash |
@@ -605,7 +606,7 @@ pub fn compile_x86_64_object(
     let mut object = NativeObjectData {
         constants: Vec::with_capacity(constants.len()),
         types,
-        relocations: Vec::with_capacity(constants.len() + helpers.len() + type_sites.len()),
+        relocations: Vec::with_capacity(constants.len() + helpers.len() + type_sites.len() + compiled.cpu_fixups.len()),
         unwind_functions,
     };
     let offset = |site| u32::try_from(site).map_err(|_| "native relocation offset exceeds object format");
@@ -613,6 +614,9 @@ pub fn compile_x86_64_object(
         let index = u32::try_from(object.constants.len()).map_err(|_| "too many native constants")?;
         object.constants.push(constant);
         object.relocations.push(NativeRelocation { offset: offset(site)?, target: NativeReference::Constant(index) });
+    }
+    for site in compiled.cpu_fixups.drain(..) {
+        object.relocations.push(NativeRelocation { offset: offset(site)?, target: NativeReference::RuntimeHelper(cpu::CPU_SLOT) });
     }
     for RuntimeFixup { offset: site, helper } in helpers {
         object.relocations.push(NativeRelocation { offset: offset(site)?, target: NativeReference::RuntimeHelper(helper.id()) });
@@ -703,6 +707,9 @@ impl LinuxRuntime {
     }
 
     pub(crate) fn patch_helper(&self, text: &mut [u8], code_base: usize, offset: usize, id: u8) -> Result<(), String> {
+        if id == cpu::CPU_SLOT {
+            return cpu::patch_cpu_load(text, offset, BSS_RT_TABLE as i64 - code_base as i64);
+        }
         let helper = RuntimeHelper::from_id(id).ok_or_else(|| format!("unknown native runtime helper {id}"))?;
         // The linked object ABI uses image-wide, relocated globals and constant
         // addresses. The standalone helper variants take local table indices.
@@ -755,9 +762,11 @@ fn build_standalone_x86_64_linux_elf(
         module.functions.iter().filter(|f| functions.contains(&f.id)),
         &mut flisp_ir::NativeTypeTags::with_context(type_defs, syms),
     )?;
-    patch_runtime_calls_rel32(
-        &mut compiled.code, LINUX_TEXT_VADDR as usize + user_base_off, &compiled.runtime_fixups, &rt.syms,
-    )?;
+    let code_base = LINUX_TEXT_VADDR as usize + user_base_off;
+    patch_runtime_calls_rel32(&mut compiled.code, code_base, &compiled.runtime_fixups, &rt.syms)?;
+    for site in compiled.cpu_fixups {
+        rt.patch_helper(&mut compiled.code, code_base, site, cpu::CPU_SLOT)?;
+    }
     let user_code_size = compiled.code.len();
 
     // 3. Patch `_start` to call the initializer and/or zero-argument main.
@@ -6384,7 +6393,8 @@ fn emit_x86_64_linux_runtime(base_vaddr: u64) -> (Vec<u8>, LinuxRuntime) {
     mov_mr(&mut c, R14, 8, R15);
     xor_rr(&mut c, RAX, RAX);
     mov_mr(&mut c, R14, 16, RAX); // globals_node = 0
-    mov_mr(&mut c, R14, 24, RAX);
+    mov_abs_load(&mut c, RAX, BSS_RT_TABLE);
+    mov_mr(&mut c, R14, cpu::FLJX_CPU_OFFSET, RAX);
     // Allocate dedicated per-image RW GC-traced globals_node if global_count > 0
     c.extend_from_slice(&[0x41, 0x8B, 0x75, 0x14]); // mov esi, [r13+20] (global_count)
     test_rr(&mut c, RSI, RSI);
@@ -6542,7 +6552,10 @@ fn emit_x86_64_linux_runtime(base_vaddr: u64) -> (Vec<u8>, LinuxRuntime) {
     align16(&mut c);
     let rt_init_table_off = c.len();
     patch_rel32(&mut c, init_rt_table_call, rt_init_table_off);
+    c.push(0x53);
+    cpu::emit_cpu_probe(&mut c);
     mov_ri64(&mut c, R10, BSS_RT_TABLE as i64);
+    mov_mr(&mut c, R10, i32::from(cpu::CPU_SLOT) * 8, R11);
     for id in 1u8..=34 {
         if let Some(h) = RuntimeHelper::from_id(id) {
             mov_ri64(&mut c, RAX, h.address(&syms) as i64);
@@ -6551,7 +6564,7 @@ fn emit_x86_64_linux_runtime(base_vaddr: u64) -> (Vec<u8>, LinuxRuntime) {
     }
     mov_ri64(&mut c, RAX, rt_clone_bigint as i64);
     mov_mr(&mut c, R10, (crate::eval_image::FLJX_HELPER_CLONE_BIGINT as i32) * 8, RAX);
-    c.push(0xC3);
+    c.extend_from_slice(&[0x5b, 0xc3]);
 
     (c, LinuxRuntime {
         unsupported_helper: rt_unsupported,

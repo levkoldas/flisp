@@ -173,19 +173,23 @@ impl Type {
     }
 
     pub fn map_nominals(&mut self, map: &mut impl FnMut(TypeId) -> TypeId) {
+        self.map_applications(&mut |id, _| *id = map(*id));
+    }
+
+    pub fn map_applications(&mut self, map: &mut impl FnMut(&mut TypeId, &mut Vec<Type>)) {
         match self {
             Type::Named { def, args } => {
-                *def = map(*def);
-                for arg in args { arg.map_nominals(map); }
+                map(def, args);
+                for arg in args { arg.map_applications(map); }
             }
             Type::Fn { params, rest, ret, .. } => {
-                for param in params { param.map_nominals(map); }
-                if let Some(rest) = rest { rest.map_nominals(map); }
-                ret.map_nominals(map);
+                for param in params { param.map_applications(map); }
+                if let Some(rest) = rest { rest.map_applications(map); }
+                ret.map_applications(map);
             }
             Type::Cell(t) | Type::Buffer(t) | Type::Slice(t) | Type::ReadSlice(t)
             | Type::FrozenBuffer(t) | Type::Continuation(t) | Type::Channel(t) | Type::Task(t)
-            | Type::Array { elem: t, .. } | Type::ScratchSlice { elem: t, .. } => t.map_nominals(map),
+            | Type::Array { elem: t, .. } | Type::ScratchSlice { elem: t, .. } => t.map_applications(map),
             _ => {}
         }
     }
@@ -639,27 +643,20 @@ impl Type {
         }
     }
 
+    pub fn children(&self) -> impl Iterator<Item = &Type> {
+        let (args, rest, ret): (&[Type], _, _) = match self {
+            Type::Cell(t) | Type::Buffer(t) | Type::Slice(t) | Type::ReadSlice(t)
+            | Type::FrozenBuffer(t) | Type::Continuation(t) | Type::Channel(t) | Type::Task(t)
+            | Type::Array { elem: t, .. } | Type::ScratchSlice { elem: t, .. } => (std::slice::from_ref(t.as_ref()), None, None),
+            Type::Fn { params, rest, ret, .. } => (params, rest.as_deref(), Some(ret.as_ref())),
+            Type::Named { args, .. } => (args, None, None),
+            _ => (&[], None, None),
+        };
+        args.iter().chain(rest).chain(ret)
+    }
+
     pub fn has_generic_or_var(&self) -> bool {
-        match self {
-            Type::Var(_) | Type::GenericParam(_) => true,
-            Type::Cell(t)
-            | Type::Buffer(t)
-            | Type::Array { elem: t, .. }
-            | Type::Slice(t)
-            | Type::ReadSlice(t)
-            | Type::FrozenBuffer(t)
-            | Type::ScratchSlice { elem: t, .. }
-            | Type::Continuation(t)
-            | Type::Channel(t)
-            | Type::Task(t) => t.has_generic_or_var(),
-            Type::Fn { params, rest, ret, .. } => {
-                params.iter().any(|p| p.has_generic_or_var())
-                    || rest.as_ref().map(|r| r.has_generic_or_var()).unwrap_or(false)
-                    || ret.has_generic_or_var()
-            }
-            Type::Named { args, .. } => args.iter().any(|a| a.has_generic_or_var()),
-            _ => false,
-        }
+        matches!(self, Type::Var(_) | Type::GenericParam(_)) || self.children().any(Type::has_generic_or_var)
     }
 
     pub fn needs_exact_native_tag(&self) -> bool {
@@ -770,14 +767,19 @@ impl TypeDef {
     }
 
     pub fn map_nominals(&mut self, map: &mut impl FnMut(TypeId) -> TypeId) {
-        fn fields(kind: &mut TypeDefKind, map: &mut impl FnMut(TypeId) -> TypeId) {
+        self.id = map(self.id);
+        self.map_field_applications(&mut |id, _| *id = map(*id));
+    }
+
+    pub fn map_field_applications(&mut self, map: &mut impl FnMut(&mut TypeId, &mut Vec<Type>)) {
+        fn fields(kind: &mut TypeDefKind, map: &mut impl FnMut(&mut TypeId, &mut Vec<Type>)) {
             match kind {
                 TypeDefKind::Record(record) => {
-                    for field in &mut record.fields { field.ty.map_nominals(map); }
+                    for field in &mut record.fields { field.ty.map_applications(map); }
                 }
                 TypeDefKind::Sum(sum) => {
                     for field in sum.variants.iter_mut().flat_map(|variant| &mut variant.fields) {
-                        field.map_nominals(map);
+                        field.map_applications(map);
                     }
                 }
                 TypeDefKind::Opaque { underlying } => {
@@ -785,7 +787,6 @@ impl TypeDef {
                 }
             }
         }
-        self.id = map(self.id);
         fields(&mut self.kind, map);
     }
 

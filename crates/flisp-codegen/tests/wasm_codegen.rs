@@ -205,6 +205,27 @@ fn scalar(id: u32, name: &str, args: &[Type], result: Type, op: Intrinsic) -> Ss
 }
 
 #[test]
+fn constant_shift_guards_follow_width_not_effect_annotations() {
+    let shift = |id, name, count| function(id, name, &[U8], U8, vec![
+        block(0, &[], vec![
+            inst(1, U32, InstOp::Const(SsaConst::UInt(count, IntWidth::U32)), EffectSet::PURE),
+            inst(2, U8, InstOp::Intrinsic { op: Intrinsic::Shr, args: values(&[0, 1]) }, EffectSet::PURE),
+        ], jump(1, &[2])),
+        block(1, &[(3, U8)], vec![], ret(3)),
+    ]);
+    let m = module(vec![shift(0, "high", 7), shift(1, "invalid", 8), shift(2, "wide", 256)]);
+    let llvm = flisp_codegen::emit_llvm_ir(&m, flisp_common::TargetTriple::Wasm32);
+    assert_eq!(llvm.matches("phi i8 [ %v2, %bb0 ]").count(), 1, "{llvm}");
+    assert_eq!(llvm.matches("phi i8 [ %v2, %sh_ok_2 ]").count(), 2, "{llvm}");
+    assert_eq!(llvm.matches("sh_trap_2:").count(), 2, "{llvm}");
+    engine_check(&m, r#"
+        assert.equal(f.high(255), 1);
+        raises(() => f.invalid(255));
+        raises(() => f.wide(255));
+    "#);
+}
+
+#[test]
 fn preserves_scalar_widths_ieee_values_and_arithmetic_failures() {
     use Intrinsic::*;
     let rows = [
@@ -487,6 +508,45 @@ fn wasm_cells_preserve_reference_identity_packed_mutation_and_unit_fields() {
     engine_check_bytes(&wasm, r#"
         assert.equal(f.main(-1), -32769n);
         assert.equal(f.main(42), 42n);
+    "#);
+}
+
+#[test]
+fn inactive_sum_lanes_cross_edges_but_consuming_a_null_reference_traps() {
+    let cell = Type::Cell(Box::new(I64));
+    let pick = function(0, "pick", &[BOOL], I64, vec![
+        block(0, &[], vec![
+            constant(1, 42),
+            intrinsic(2, cell.clone(), Intrinsic::CellNew, &[1]),
+            inst(3, cell.clone(), InstOp::Const(SsaConst::NullRef), EffectSet::PURE),
+        ], jump(1, &[3])),
+        block(1, &[(4, cell.clone())], vec![
+            inst(5, cell.clone(), InstOp::Copy(ValueId(4)), EffectSet::PURE),
+            inst(6, cell, InstOp::Select {
+                cond: ValueId(0), then_val: ValueId(2), else_val: ValueId(5),
+            }, EffectSet::PURE),
+            intrinsic(7, I64, Intrinsic::CellGet, &[6]),
+        ], ret(7)),
+    ]);
+    engine_check(&module(vec![pick]), "assert.equal(f.pick(1), 42n); traps(() => f.pick(0));");
+}
+
+#[test]
+fn invariant_optional_buffer_is_only_read_under_its_tag() {
+    let wasm = compile_source(r#"
+        (data Packet Empty (Full (Buffer I64)))
+        (defn main ((present Bool) (n I64)) I64
+          (let ((p (if present (Full (make-buffer 7usize 42i64)) Empty)))
+            (loop ((i n) (total 0i64))
+              (if (= i 0) total
+                  (recur (- i 1) (+ total (match p
+                    (Empty 1)
+                    ((Full b) (as-i64 (buffer-length b))))))))))
+    "#);
+    engine_check_bytes(&wasm, r#"
+        assert.equal(f.main(0, 3n), 3n);
+        assert.equal(f.main(1, 3n), 21n);
+        assert.equal(f.main(0, 0n), 0n);
     "#);
 }
 
@@ -791,6 +851,231 @@ fn wasm_supports_extended_strings_scratch_identity_and_slice_bulk_ops() {
                    (= (string->i64 "-9223372036854775808") -9223372036854775808)
                    (identical? a a)
                    (not (identical? a b))))))
+    "#;
+    for optimized in [false, true] {
+        engine_check_bytes(&compile_source_at(source, optimized), "assert.equal(f.main(), 1);");
+    }
+}
+
+#[test]
+fn wasm_packets_cover_strides_guards_and_reduction_seeds() {
+    let wasm = compile_source(r#"
+        (export make put window pairs quads dot guarded backward embedded)
+        (defn backward ((x (Slice U64)) (seed U64)) U64
+          (loop ((i (length x)) (a seed))
+            (if (> i 0usize)
+                (let ((j (- i 1))) (recur j (bit-and a (bit-or (shl (ref x j) 5u32) 15u64)))) a)))
+        (defn embedded ((x (Slice U64)) (seed U64)) U64
+          (loop ((j 0u64) (total seed))
+            (if (< j 3u64)
+                (let ((s (loop ((i 0usize) (a (+ total j)))
+                           (if (< i (length x))
+                               (recur (+ i 1) (+ a (bit-xor (ref x i) 123u64))) a))))
+                  (recur (+ j 1) (* s 7u64)))
+                total)))
+        (defn make ((n USize)) (Slice U64) (buffer->slice (make-buffer n 0u64)))
+        (defn put ((x (Slice U64)) (i USize) (v U64)) Unit (set! x i v))
+        (defn window ((x (Slice U64)) (i USize) (j USize)) (Slice U64) (subslice x i j))
+        (defn pairs ((x (Slice U64)) (seed U64)) U64
+          (loop ((i 0usize) (a seed))
+            (if (< (+ i 1) (length x))
+                (recur (+ i 2) (+ a (* (ref x i) (shr (ref x (+ i 1)) 7u32)))) a)))
+        (defn quads ((x (Slice U64))) U64
+          (loop ((i 0usize) (a 83u64))
+            (if (< (+ i 3) (length x))
+                (recur (+ i 4) (bit-xor a (+ (* (ref x (+ i 3)) (ref x i))
+                                            (- (ref x (+ i 1)) (ref x (+ i 2)))))) a)))
+        (defn dot ((x (Slice U64)) (y (Slice U64))) U64
+          (loop ((i 0usize) (a 3u64))
+            (if (< i (length x)) (recur (+ i 1) (+ a (* (ref x i) (ref y i)))) a)))
+        (defn guarded ((x (Slice U64)) (y (Slice U64))) U64
+          (if (= (length x) (length y))
+              (loop ((i 0usize) (a 3u64))
+                (if (< i (length x)) (recur (+ i 1) (+ a (* (ref x i) (ref y i)))) a))
+              997u64))
+    "#);
+    assert!(wasm.windows(3).any(|w| w == [0xfd, 0xd5, 1]), "expected i64x2.mul");
+    engine_check_bytes(&wasm, r#"
+        const data = Array.from({length: 56}, (_, i) => BigInt.asUintN(64, BigInt(i) * 0x9e3779b97f4a7c15n));
+        const all = f.make(BigInt(data.length));
+        data.forEach((v, i) => f.put(all, BigInt(i), v));
+        const word = x => BigInt.asIntN(64, x);
+        for (let n = 0; n < 50; ++n) {
+            const x = f.window(all, 1n, BigInt(n + 1)), y = f.window(all, 3n, BigInt(n + 3));
+            const longer = f.window(all, 3n, BigInt(n + 4));
+            let p = -19n, q = 83n, d = 3n;
+            for (let i = 1; i <= n; ++i) d += data[i] * data[i + 2];
+            for (let i = 1; i + 1 <= n; i += 2) p += data[i] * (data[i + 1] >> 7n);
+            for (let i = 1; i + 3 <= n; i += 4) q ^= data[i + 3] * data[i] + data[i + 1] - data[i + 2];
+            let mask = -6n, total = -123n, sum = 0n;
+            for (let i = 1; i <= n; ++i) {
+                mask &= (data[i] << 5n) | 15n;
+                sum += data[i] ^ 123n;
+            }
+            for (let j = 0n; j < 3n; ++j) total = (total + j + sum) * 7n;
+            assert.equal(f.backward(x, -6n), word(mask));
+            assert.equal(f.embedded(x, -123n), word(total));
+            assert.equal(f.pairs(x, -19n), word(p));
+            assert.equal(f.quads(x), word(q));
+            assert.equal(f.dot(x, longer), word(d));
+            assert.equal(f.guarded(x, y), word(d));
+            assert.equal(f.guarded(x, longer), 997n);
+            raises(() => f.dot(longer, x));
+        }
+    "#);
+}
+
+#[test]
+fn wasm_packets_preserve_overlap_order_and_partial_writes() {
+    let wasm = compile_source(r#"
+        (export make put get window forward backward affine)
+        (defn make ((n USize)) (Slice U64) (buffer->slice (make-buffer n 0u64)))
+        (defn put ((x (Slice U64)) (i USize) (v U64)) Unit (set! x i v))
+        (defn get ((x (Slice U64)) (i USize)) U64 (ref x i))
+        (defn window ((x (Slice U64)) (i USize) (j USize)) (Slice U64) (subslice x i j))
+        (defn forward ((d (Slice U64)) (s (Slice U64)) (a U64) (b U64)) Unit
+          (loop ((i 0usize))
+            (if (< i (length s))
+                (begin (set! d i (bit-xor (shl (+ (ref s i) a) 3u32) b)) (recur (+ i 1))) ())))
+        (defn backward ((d (Slice U64)) (s (Slice U64)) (a U64) (b U64)) Unit
+          (loop ((i (length s)))
+            (if (> i 0usize)
+                (let ((j (- i 1))) (set! d j (bit-xor (shl (+ (ref s j) a) 3u32) b)) (recur j)) ())))
+        (defn affine ((d (Slice U64)) (s (Slice U64))) Unit
+          (loop ((i 0usize))
+            (if (< i (length s)) (begin (set! d i (+ (* (ref s i) 3u64) 9u64)) (recur (+ i 1))) ())))
+    "#);
+    assert!(wasm.windows(3).any(|w| w == [0xfd, 0xcb, 1]), "expected i64x2.shl");
+    engine_check_bytes(&wasm, r#"
+        const all = f.make(40n), word = x => BigInt.asIntN(64, x);
+        const view = (i, n) => f.window(all, BigInt(i), BigInt(i + n));
+        for (const op of [f.forward, f.backward, f.affine]) {
+            for (const [dst, src] of [[3, 3], [2, 3], [3, 2], [5, 3], [1, 3], [20, 2]]) {
+                for (const n of [0, 1, 2, 3, 4, 5, 16, 17]) {
+                    const data = Array.from({length: 40}, (_, i) => BigInt(i) * 0x4000000000000007n);
+                    data.forEach((v, i) => f.put(all, BigInt(i), v));
+                    if (op === f.affine) op(view(dst, n), view(src, n));
+                    else op(view(dst, n), view(src, n), 31n, -7n);
+                    for (let j = 0; j < n; ++j) {
+                        const i = op === f.backward ? n - j - 1 : j, v = data[src + i];
+                        data[dst + i] = op === f.affine ? 3n * v + 9n : ((v + 31n) << 3n) ^ -7n;
+                    }
+                    data.forEach((v, i) => assert.equal(f.get(all, BigInt(i)), word(v)));
+                }
+            }
+            const short = f.make(7n), source = f.make(8n);
+            raises(() => op(short, source, 31n, -7n));
+            for (let i = 0n; i < 7n; ++i) {
+                assert.equal(f.get(short, i), op === f.backward ? 0n : op === f.affine ? 9n : (31n << 3n) ^ -7n);
+            }
+        }
+    "#);
+}
+
+#[test]
+fn wasm_packets_compare_and_wrap_at_element_width() {
+    for (ty, bits, signed) in [
+        ("I8", 8, true), ("U8", 8, false), ("I16", 16, true), ("U16", 16, false),
+        ("I32", 32, true), ("U32", 32, false), ("I64", 64, true),
+    ] {
+        let suffix = ty.to_lowercase();
+        let wasm = compile_source(&format!(r#"
+            (export make put mix product flags)
+            (defn make ((n USize)) (Slice {ty}) (buffer->slice (make-buffer n 0{suffix})))
+            (defn put ((x (Slice {ty})) (i USize) (v {ty})) Unit (set! x i v))
+            (defn mix ((x (Slice {ty})) (seed {ty}) (k {ty}) (limit {ty})) {ty}
+              (loop ((i 0usize) (a seed))
+                (if (< i (length x))
+                    (let ((v (ref x i)))
+                      (recur (+ i 1) (bit-xor a (if (> v limit) (* v k) (- k v))))) a)))
+            (defn flags ((x (Slice {ty})) (key {ty})) {ty}
+              (loop ((i 0usize) (a 0{suffix}))
+                (if (< i (length x))
+                    (let ((v (ref x i)))
+                      (recur (+ i 1) (bit-or a (if (= v key) (shr v 3u32) 0{suffix})))) a)))
+            (defn product ((x (Slice {ty})) (seed {ty})) {ty}
+              (loop ((i 0usize) (a seed))
+                (if (< i (length x))
+                    (recur (+ i 1) (* a (bit-or (shl (ref x i) 1u32) 1{suffix}))) a)))
+        "#));
+        assert!(wasm.windows(2).any(|w| w == [0xfd, 0x52]), "expected v128.bitselect for {ty}");
+        engine_check_bytes(&wasm, &format!(r#"
+            const bits = {bits}, signed = {signed};
+            const narrow = v => (signed ? BigInt.asIntN : BigInt.asUintN)(bits, v);
+            const host = v => bits === 64 ? BigInt.asIntN(64, v) : Number(BigInt.asIntN(32, narrow(v)));
+            const limit = narrow(-91n), k = narrow(167n);
+            for (let n = 0; n <= 35; n++) {{
+                const x = f.make(BigInt(n));
+                let a = narrow(-19n), p = narrow(31n);
+                for (let i = 0; i < n; i++) {{
+                    const v = narrow(0x92233648773102abn * BigInt(i) - 91n);
+                    f.put(x, BigInt(i), host(v));
+                    a = narrow(a ^ (v > limit ? v * k : k - v));
+                    p = narrow(p * ((v << 1n) | 1n));
+                }}
+                assert.equal(f.flags(x, host(limit)), host(n === 0 ? 0n : limit >> 3n));
+                assert.equal(f.mix(x, host(-19n), host(k), host(limit)), host(a));
+                assert.equal(f.product(x, host(31n)), host(p));
+            }}
+        "#));
+    }
+}
+
+#[test]
+fn wasm_packets_round_each_float_operation_and_keep_special_values() {
+    for (ty, zero, opcode) in [("F32", "0.0f32", 0xe7), ("F64", "0.0", 0xf3)] {
+        let wasm = compile_source(&format!(r#"
+            (export make put get transform)
+            (defn make ((n USize)) (Slice {ty}) (buffer->slice (make-buffer n {zero})))
+            (defn put ((x (Slice {ty})) (i USize) (v {ty})) Unit (set! x i v))
+            (defn get ((x (Slice {ty})) (i USize)) {ty} (ref x i))
+            (defn transform ((x (Slice {ty})) (a {ty}) (b {ty}) (d {ty})) Unit
+              (loop ((i 0usize))
+                (if (< i (length x))
+                    (begin (set! x i (f/ (f+ (f* (ref x i) a) b) d)) (recur (+ i 1))) ())))
+        "#));
+        assert!(wasm.windows(3).any(|w| w == [0xfd, opcode, 1]), "expected packed {ty} division");
+        engine_check_bytes(&wasm, &format!(r#"
+            const round = '{ty}' === 'F32' ? Math.fround : x => x;
+            const epsilon = 2 ** ('{ty}' === 'F32' ? -13 : -27);
+            const values = [1 - epsilon, -0, Infinity, NaN, 0, -Infinity, 1.5, -2.25, 1 - epsilon];
+            for (const [a, b, d] of [[1 + epsilon, -1, 3], [1, -0, 2], [1, -0, 0]]) {{
+                for (let n = 0; n <= values.length; n++) {{
+                    const x = f.make(BigInt(n));
+                    for (let i = 0; i < n; ++i) f.put(x, BigInt(i), values[i]);
+                    f.transform(x, a, b, d);
+                    for (let i = 0; i < n; ++i) {{
+                        const expected = round(round(round(values[i] * a) + b) / d);
+                        assert.equal(f.get(x, BigInt(i)), expected);
+                    }}
+                }}
+            }}
+        "#));
+    }
+}
+
+#[test]
+fn wasm_string_scans_keep_unsigned_utf8_lanes_and_relative_offsets() {
+    let source = r#"
+        (defn sum-text ((s String)) USize
+          (let ((bytes (string->bytes s)))
+            (loop ((i 0usize) (acc 18446744073709551610usize))
+              (if (< i (buffer-length bytes))
+                  (recur (+ i 1usize) (+ acc (as-usize (buffer-ref bytes i)))) acc))))
+        (defn occurrences ((s String) (key U8)) USize
+          (loop ((i 0usize) (n 7usize))
+            (if (< i (string-byte-len s))
+                (recur (+ i 1usize) (+ n (if (= key (string-byte-at s i)) 1usize 0usize))) n)))
+        (defn find-in-text ((s String) (key U8)) USize
+          (let ((n (string-byte-len s)))
+            (loop ((i 0usize)) (if (< i n) (if (= key (string-byte-at s i)) i (recur (+ i 1usize))) n))))
+        (defn main () Bool
+          (let ((s "λ0123456789abcdefλ!"))
+            (and (= (sum-text s) 1935usize)
+                 (= (sum-text "") 18446744073709551610usize)
+                 (= (occurrences s 187u8) 9usize) (= (occurrences s 0u8) 7usize)
+                 (= (find-in-text s 187u8) 1usize) (= (find-in-text s 33u8) 20usize)
+                 (= (find-in-text s 0u8) 21usize) (= (find-in-text "" 0u8) 0usize))))
     "#;
     for optimized in [false, true] {
         engine_check_bytes(&compile_source_at(source, optimized), "assert.equal(f.main(), 1);");

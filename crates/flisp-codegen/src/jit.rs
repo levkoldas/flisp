@@ -59,7 +59,7 @@ unsafe impl Send for JitModule {}
 unsafe impl Sync for JitModule {}
 
 #[cfg(not(target_arch = "aarch64"))]
-const HOST_CALLING_CONV: CallingConv =
+pub(crate) const HOST_CALLING_CONV: CallingConv =
     if cfg!(windows) { CallingConv::Win64 } else { CallingConv::SysV };
 
 #[cfg(target_arch = "aarch64")]
@@ -78,7 +78,7 @@ impl JitModule {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let mut cg = X86_64Codegen::new(HOST_CALLING_CONV);
+            let mut cg = X86_64Codegen::new(HOST_CALLING_CONV).for_host();
             let compiled = cg.compile_functions(module.functions.iter(), &mut NativeTypeTags::default())?;
             Self::from_compiled(compiled, None)
         }
@@ -93,14 +93,15 @@ impl JitModule {
         type_tags: &mut NativeTypeTags,
         instrumentation: RuntimeInstrumentation,
     ) -> Result<Self, String> {
-        let compiled = Self::compile_runtime_image(module, const_base, type_tags, instrumentation)?;
         #[cfg(target_arch = "aarch64")]
         {
-            let _ = (const_base, type_tags, instrumentation);
+            let compiled = Self::compile_runtime_image(module, const_base, type_tags, instrumentation)?;
             return Self::from_aarch64(compiled, Some(&syms));
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
+            let cg = X86_64Codegen::new_hosted(HOST_CALLING_CONV, const_base, instrumentation.allocations).for_host();
+            let compiled = Self::compile_hosted_x86(cg, module, type_tags, instrumentation.frames)?;
             Self::from_compiled(compiled, Some(&syms))
         }
     }
@@ -122,12 +123,19 @@ impl JitModule {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let mut cg = X86_64Codegen::new_hosted(HOST_CALLING_CONV, const_base, instrumentation.allocations);
-            if instrumentation.frames {
-                cg.collect_debug_locations();
-            }
-            cg.compile_functions(module.functions.iter(), type_tags)
+            let cg = X86_64Codegen::new_hosted(HOST_CALLING_CONV, const_base, instrumentation.allocations);
+            Self::compile_hosted_x86(cg, module, type_tags, instrumentation.frames)
         }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn compile_hosted_x86(
+        mut cg: X86_64Codegen, module: &SsaModule, type_tags: &mut NativeTypeTags, frames: bool,
+    ) -> Result<CompiledX86_64, String> {
+        if frames {
+            cg.collect_debug_locations();
+        }
+        cg.compile_functions(module.functions.iter(), type_tags)
     }
 
     /// Install a hosted image emitted for this host ABI, resolving its runtime imports.
@@ -165,6 +173,11 @@ impl JitModule {
             {
                 return Err("native image entry offset is out of bounds".into());
             }
+            let mut compiled = compiled;
+            if tramp.longjmp_or_restore < 4 || compiled.code[..4] != [0; 4] {
+                return Err("invalid native image CPU feature slot".into());
+            }
+            compiled.code[0] = crate::x86_64::cpu::host_features();
             Self::from_compiled(compiled, Some(syms))
         }
     }
@@ -374,6 +387,15 @@ impl JitModule {
         let f: extern "C" fn(*const u8, usize, u8) -> u64 = unsafe { std::mem::transmute(ptr) };
         Some(f(slice.as_ptr(), slice.len(), needle))
     }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(crate) fn install_test_kernel(code: Vec<u8>, entry: usize) -> JitModule {
+    let image = CompiledX86_64::from_runtime_parts(
+        code, HashMap::from([("kernel".into(), entry)]), Vec::new(),
+        TrampolineOffsets::default(), ModuleConstPool::default(),
+    );
+    JitModule::from_compiled(image, None).unwrap()
 }
 
 impl Drop for JitModule {

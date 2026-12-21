@@ -403,8 +403,12 @@ fn emit_llvm_func(out: &mut String, func: &SsaFunction, module: &SsaModule, ctx:
     // Backward-collect `base_ptr` SSA values reaching a GC-ref `UncheckedStore` so `SliceDataPtr`,
     // `Copy`, `Select`, and block-param PHIs carry the exact GC object header owner to write barriers.
     let mut needs_owner_tracking: HashSet<ValueId> = HashSet::new();
+    let mut shift_counts = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
+            if let InstOp::Const(SsaConst::UInt(count, IntWidth::U32)) = inst.op && count < 64 {
+                shift_counts.insert(inst.result, count as u32);
+            }
             if let InstOp::UncheckedStore { base_ptr, elem_ty, .. } = &inst.op {
                 if elem_needs_write_barrier(elem_ty) {
                     needs_owner_tracking.insert(*base_ptr);
@@ -534,6 +538,12 @@ fn emit_llvm_func(out: &mut String, func: &SsaFunction, module: &SsaModule, ctx:
     // Precompute the actual exit LLVM label of each SSA block (accounting for inline guard
     // splits inside CheckedLoad/CheckedStore/Expect/IntDiv/IntRem/Shl/Shr/U32ToChar) so
     // successor `phi` nodes always reference the exact predecessor basic block label.
+    let shift_guard = |inst: &flisp_ir::SsaInst| {
+        let InstOp::Intrinsic { op: Intrinsic::Shl | Intrinsic::Shr, args } = &inst.op else { return None };
+        let [_, count] = args.as_slice() else { return None };
+        let bits = llvm_int_bits(llvm_ty(&inst.ty));
+        shift_counts.get(count).is_none_or(|&n| n >= bits).then_some((*count, bits))
+    };
     let mut exit_labels: Vec<String> = Vec::with_capacity(func.blocks.len());
     for bb in &func.blocks {
         let mut cur_label = format!("bb{}", bb.id.0);
@@ -558,7 +568,7 @@ fn emit_llvm_func(out: &mut String, func: &SsaFunction, module: &SsaModule, ctx:
                         format!("dovf_ok_{r}")
                     };
                 }
-                InstOp::Intrinsic { op: Intrinsic::Shl | Intrinsic::Shr, args } if args.len() == 2 => {
+                _ if shift_guard(inst).is_some() => {
                     cur_label = format!("sh_ok_{r}");
                 }
                 InstOp::Intrinsic { op: Intrinsic::ReduceOrdered | Intrinsic::ReduceFast, args }
@@ -705,6 +715,16 @@ fn emit_llvm_func(out: &mut String, func: &SsaFunction, module: &SsaModule, ctx:
         }
 
         for inst in &bb.insts {
+            if let Some((count, bits)) = shift_guard(inst) {
+                let r = inst.result.0;
+                let ty = val_types.get(&count).map(llvm_ty).unwrap_or("i32");
+                let _ = writeln!(out, "  %sh_oob_{r} = icmp uge {ty} %v{}, {bits}", count.0);
+                let _ = writeln!(out, "  br i1 %sh_oob_{r}, label %sh_trap_{r}, label %sh_ok_{r}");
+                let _ = writeln!(out, "sh_trap_{r}:");
+                let _ = writeln!(out, "  call void @flisp_rt_raise(i64 3)");
+                let _ = writeln!(out, "  unreachable");
+                let _ = writeln!(out, "sh_ok_{r}:");
+            }
             emit_llvm_inst(out, inst, module, &val_types, &split_slice_params, &slice_data_owners, ctx);
         }
 
@@ -1055,7 +1075,7 @@ fn emit_llvm_inst(
                 let _ = writeln!(out, "  %sptr_raw_{r} = getelementptr inbounds i8, ptr %v{}_ptr, i64 0", slice.0);
             } else if matches!(
                 val_types.get(slice),
-                Some(Type::Buffer(_) | Type::Array { .. } | Type::ScratchSlice { .. })
+                Some(Type::String | Type::Buffer(_) | Type::Array { .. } | Type::ScratchSlice { .. })
             ) {
                 // Inline-payload containers store elements directly starting at byte offset 16.
                 let _ = writeln!(out, "  %sptr_raw_{r} = getelementptr inbounds i8, ptr %v{}, i64 16", slice.0);
@@ -1684,14 +1704,6 @@ fn emit_llvm_inst(
                 Intrinsic::Shl | Intrinsic::Shr | Intrinsic::Rotl | Intrinsic::Rotr => {
                     let b_ty = val_types.get(&args[1]).map(llvm_ty).unwrap_or("i32");
                     let db = llvm_int_bits(ty);
-                    if matches!(op, Intrinsic::Shl | Intrinsic::Shr) {
-                        let _ = writeln!(out, "  %sh_oob_{r} = icmp uge {b_ty} %v{b}, {db}");
-                        let _ = writeln!(out, "  br i1 %sh_oob_{r}, label %sh_trap_{r}, label %sh_ok_{r}");
-                        let _ = writeln!(out, "sh_trap_{r}:");
-                        let _ = writeln!(out, "  call void @flisp_rt_raise(i64 3)");
-                        let _ = writeln!(out, "  unreachable");
-                        let _ = writeln!(out, "sh_ok_{r}:");
-                    }
                     let shift_val = if b_ty == ty {
                         format!("%v{b}")
                     } else {

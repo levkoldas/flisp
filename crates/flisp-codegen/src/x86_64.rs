@@ -7,7 +7,7 @@ use crate::regalloc::{
 };
 use crate::runtime_abi::{
     ConstPoolBase, GcShadowFrame, ModuleConstPool, NativeTrapCode, RuntimeFixup, RuntimeHelper,
-    RuntimeSymbols,
+    RuntimeSymbols, NeedleSource, ScanResult, byte_scan,
 };
 use crate::trampolines::{TrampolineOffsets, emit_x86_64_trampolines};
 use flisp_common::OriginId;
@@ -20,6 +20,13 @@ use flisp_ir::{
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{Arguments, Write};
+
+mod allocation;
+mod avx;
+mod avx512;
+mod bytes;
+pub(crate) mod cpu;
+mod vex;
 
 /// Physical x86-64 GPR encoding numbers.
 pub const RAX: u8 = 0;
@@ -166,6 +173,7 @@ pub struct CompiledX86_64 {
     /// Unresolved scalar globals: RIP-relative disp32 field byte offset and binding.
     pub global_relocations: Vec<(usize, BindingId)>,
     pub runtime_fixups: Vec<RuntimeFixup>,
+    pub(crate) cpu_fixups: Vec<usize>,
     pub stack_maps: Vec<StackMapEntry>,
     pub asm_listing: String,
     pub trampolines: TrampolineOffsets,
@@ -193,6 +201,7 @@ impl CompiledX86_64 {
             direct_relocations: Vec::new(),
             global_relocations: Vec::new(),
             runtime_fixups,
+            cpu_fixups: Vec::new(),
             stack_maps: Vec::new(),
             asm_listing: String::new(),
             trampolines,
@@ -211,7 +220,6 @@ impl CompiledX86_64 {
 /// - Sound Rideau-Serpette-Leroy parallel-move cycle breaking (for block params AND calls!)
 /// - Exact signed vs unsigned comparisons (`jl/jb`, `jle/jbe`, `jg/ja`, `jge/jae`, `setcc`) & IEEE-754 `ucomisd`
 /// - Immediate operand folding (`add r, imm`, `sub r, imm`, `cmp r, imm`, `shl/shr r, imm`)
-/// - Branchless `InstOp::Select` via `cmovnz` (zero branch mispredictions!)
 /// - Complete integer (`div`/`rem`/`shl`/`shr`/`sar`/casts with inline checked traps) + SSE2 scalar float ops
 /// - Native x86-64 control-transfer trampolines for `try`/`raise`, `with-delimiter`, and multi-shot `call/cc`!
 /// - Pure baseline SSE2 SIMD kernels:
@@ -221,6 +229,7 @@ impl CompiledX86_64 {
 ///   * Packed qword affine transforms with alias and length guards (`U64AffineTransform`)
 pub struct X86_64Codegen {
     pub cc: CallingConv,
+    cpu: cpu::Target,
     has_runtime: bool,
     hosted_runtime: bool,
     profile_allocations: bool,
@@ -242,6 +251,7 @@ impl X86_64Codegen {
     pub fn new(cc: CallingConv) -> Self {
         Self {
             cc,
+            cpu: cpu::Target::Fixed(0),
             has_runtime: false,
             hosted_runtime: false,
             profile_allocations: false,
@@ -263,6 +273,7 @@ impl X86_64Codegen {
     pub(crate) fn new_object(cc: CallingConv) -> Self {
         Self {
             has_runtime: true,
+            cpu: cpu::Target::Relocatable(Vec::new()),
             object_constants: Some(Vec::new()),
             ..Self::new(cc)
         }
@@ -271,6 +282,7 @@ impl X86_64Codegen {
     pub(crate) fn new_relocatable_runtime(cc: CallingConv, const_base: ConstPoolBase) -> Self {
         Self {
             has_runtime: true,
+            cpu: cpu::Target::Relocatable(Vec::new()),
             const_base,
             ..Self::new(cc)
         }
@@ -280,6 +292,7 @@ impl X86_64Codegen {
         cc: CallingConv, const_base: ConstPoolBase, profile_allocations: bool,
     ) -> Self {
         Self {
+            cpu: cpu::Target::Hosted,
             has_runtime: true, hosted_runtime: true, profile_allocations, const_base, ..Self::new(cc)
         }
     }
@@ -332,7 +345,7 @@ impl X86_64Codegen {
 
     fn emit_functions<'a>(
         &mut self,
-        functions: impl Iterator<Item = &'a SsaFunction>,
+        functions: impl Iterator<Item = &'a SsaFunction> + Clone,
         signatures: impl Iterator<Item = &'a SsaFunction>,
         type_tags: &mut NativeTypeTags,
         external_globals: bool,
@@ -340,14 +353,21 @@ impl X86_64Codegen {
         let mut func_offsets = HashMap::new();
         let mut func_id_offsets = HashMap::new();
         let mut call_patches = Vec::new();
+        let mut decimals = bytes::DecimalSites::default();
         let mut global_relocations = external_globals.then(Vec::new);
         let mut func_addr_patches: Vec<(usize, FuncId)> = Vec::new();
         let mut wrapper_addr_patches: Vec<(usize, FuncId)> = Vec::new();
         let mut needed_wrappers = BTreeSet::new();
 
+        let shadow = crate::regalloc::ShadowAnalysis::new(functions.clone(), self.hosted_runtime);
         let func_meta: HashMap<_, _> = signatures.map(|f| (f.id, f.params.as_slice())).collect();
 
         self.code.clear();
+        match &mut self.cpu {
+            cpu::Target::Hosted => self.code.extend_from_slice(&0u32.to_le_bytes()),
+            cpu::Target::Relocatable(sites) => sites.clear(),
+            _ => {}
+        }
         self.runtime_fixups.clear();
         if let Some(constants) = &mut self.object_constants {
             constants.clear();
@@ -388,11 +408,13 @@ impl X86_64Codegen {
                 func,
                 &func_meta,
                 &mut call_patches,
+                &mut decimals,
                 &mut func_addr_patches,
                 &mut wrapper_addr_patches,
                 &mut needed_wrappers,
                 type_tags,
                 global_relocations.as_mut(),
+                &shadow,
             )?;
         }
 
@@ -436,6 +458,7 @@ impl X86_64Codegen {
             call_patches.push((patch_at, fid, DirectRelocKind::Jump));
         }
 
+        self.emit_decimal_helpers(decimals)?;
         let mut direct_relocations = Vec::new();
         for (patch_off, target_fid, kind) in call_patches {
             if let Some(&target_off) = func_id_offsets.get(&target_fid) {
@@ -476,6 +499,10 @@ impl X86_64Codegen {
             direct_relocations,
             global_relocations: global_relocations.unwrap_or_default(),
             runtime_fixups: std::mem::take(&mut self.runtime_fixups),
+            cpu_fixups: match &mut self.cpu {
+                cpu::Target::Relocatable(sites) => std::mem::take(sites),
+                _ => Vec::new(),
+            },
             stack_maps: std::mem::take(&mut self.stack_maps),
             asm_listing: self.listing.as_mut().map(std::mem::take).unwrap_or_default(),
             trampolines: self.trampolines,
@@ -503,14 +530,17 @@ impl X86_64Codegen {
         func: &SsaFunction,
         func_meta: &HashMap<FuncId, &[(ValueId, Type)]>,
         call_patches: &mut Vec<(usize, FuncId, DirectRelocKind)>,
+        decimals: &mut bytes::DecimalSites,
         func_addr_patches: &mut Vec<(usize, FuncId)>,
         wrapper_addr_patches: &mut Vec<(usize, FuncId)>,
         needed_wrappers: &mut BTreeSet<FuncId>,
         type_tags: &mut NativeTypeTags,
         mut global_relocations: Option<&mut Vec<(usize, BindingId)>>,
+        shadow: &crate::regalloc::ShadowAnalysis,
     ) -> Result<(), String> {
         // SIMD Vector Idiom Fast Paths (compiler-verified by `flisp-opt`!)
         let start = self.code.len();
+        let aggregate_base = crate::runtime_abi::aggregate_base(self.hosted_runtime) as i32;
         let complete_simd = self.try_emit_simd_idiom(func);
         if !complete_simd && (self.has_runtime || !func.is_closure_fn)
             && let [LoopVectorIdiom::U64AffineTransform { dst, src, backward, scale, bias, .. }] =
@@ -519,7 +549,9 @@ impl X86_64Codegen {
             && let Some(dst_index) = func.params.iter().position(|(value, _)| value == dst)
             && func.params[1 - dst_index].0 == *src
         {
-            self.emit_sse2_u64_affine(dst_index, *backward, *scale, *bias);
+            if !self.avx_affine(Some(dst_index), *backward, 0, *scale, *bias) {
+                self.emit_sse2_u64_affine(dst_index, *backward, *scale, *bias);
+            }
             // A failed entry guard lands at the untouched scalar prologue.
         }
         if let Some(locations) = &mut self.locations
@@ -541,6 +573,7 @@ impl X86_64Codegen {
         // BEFORE register allocation so skipped/folded SSA values never consume physical registers!
         let mut const_imms: HashMap<ValueId, i64> = HashMap::new();
         let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+        let mut literals = HashMap::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
                 if let InstOp::Const(ref c) = inst.op {
@@ -548,11 +581,10 @@ impl X86_64Codegen {
                         SsaConst::Int(v, _) => {
                             const_imms.insert(inst.result, *v);
                         }
-                        SsaConst::UInt(v, _)
-                            if *v <= i32::MAX as u64 || (*v as i64) >= i32::MIN as i64 =>
-                        {
+                        SsaConst::UInt(v, _) => {
                             const_imms.insert(inst.result, *v as i64);
                         }
+                        SsaConst::String(text) => { literals.insert(inst.result, (text.as_str(), 0)); }
                         SsaConst::Bool(b) => {
                             const_imms.insert(inst.result, *b as i64);
                         }
@@ -568,67 +600,117 @@ impl X86_64Codegen {
             });
         }
 
-        let mut fused_cmps: HashMap<ValueId, (Intrinsic, ValueId, ValueId)> = HashMap::new();
-        let mut folded_idx_loads: HashMap<ValueId, (ValueId, i32)> = HashMap::new();
+        let constant_divisor = |inst: &flisp_ir::SsaInst| {
+            let InstOp::Intrinsic { op: Intrinsic::IntDiv | Intrinsic::IntRem, args } = &inst.op else {
+                return None;
+            };
+            let [_, rhs] = args.as_slice() else { return None };
+            let Type::Int(width) = inst.ty else { return None };
+            if width.is_signed() { return None; }
+            let divisor = *const_imms.get(rhs)? as u64;
+            (divisor != 0).then_some((*rhs, divisor, width.bits()))
+        };
+
+        let mut fused_cmps = HashMap::new();
+        let mut branch_tests = HashMap::new();
+        let mut remainder_tests = HashMap::new();
+        let mut folded_addresses = HashMap::new();
         let mut folded_mem_alu: HashMap<ValueId, (Intrinsic, ValueId, ValueId, i32)> = HashMap::new();
         let mut skipped_vals: HashSet<ValueId> = HashSet::new();
         let mut folded_const_uses: HashMap<ValueId, usize> = HashMap::new();
+        let tables = crate::byte_tables::plan(func, &val_types, &use_counts,
+            |v| const_imms.get(&v).map(|&n| n as u64), &mut skipped_vals, &mut folded_const_uses);
+        let mut table_patches = Vec::with_capacity(tables.sites.len());
+        let single_use = |v: &ValueId| use_counts.get(v) == Some(&1);
 
         for bb in &func.blocks {
-            if let Terminator::Branch { cond, .. } = bb.term {
-                if use_counts.get(&cond).copied().unwrap_or(0) == 1 {
-                    if let Some(last_inst) = bb.insts.last() {
-                        if last_inst.result == cond {
-                            if let InstOp::Intrinsic { op, ref args } = last_inst.op {
-                                if args.len() == 2
-                                    && is_cmp_op(op)
-                                    && !is_val_float(args[0], &val_types)
-                                    && val_types.get(&args[0]) != Some(&Type::BigInt)
-                                {
-                                    fused_cmps.insert(cond, (op, args[0], args[1]));
-                                    skipped_vals.insert(cond);
-                                    if let Some(&imm) = const_imms.get(&args[1]) {
-                                        if (i32::MIN as i64..=i32::MAX as i64).contains(&imm) {
-                                            *folded_const_uses.entry(args[1]).or_insert(0) += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut local_idx_add: HashMap<ValueId, (ValueId, i64, ValueId)> = HashMap::new();
+            let mut local_cmps = HashMap::new();
+            let mut local_payloads = HashMap::new();
+            let mut local_remainders = HashMap::new();
+            let mut local_idx_add: HashMap<ValueId, (ValueId, i64)> = HashMap::new();
             let mut local_field_load: HashMap<ValueId, (ValueId, i32)> = HashMap::new();
             for inst in &bb.insts {
+                if !tables.sites.is_empty() && (skipped_vals.contains(&inst.result) || tables.sites.contains_key(&inst.result)) {
+                    continue;
+                }
                 if !inst.effect.is_subeffect_of(flisp_common::EffectSet::READ)
                     || crate::regalloc::inst_may_gc(&inst.op)
                 {
                     local_field_load.clear();
                 }
+                if crate::regalloc::inst_may_gc(&inst.op) {
+                    local_cmps.clear();
+                    local_payloads.clear();
+                }
+                if let Some((rhs, divisor, bits)) = constant_divisor(inst) {
+                    if bits == 64 && !divisor.is_power_of_two() && single_use(&inst.result)
+                        && let InstOp::Intrinsic { op: Intrinsic::IntRem, args } = &inst.op
+                    {
+                        local_remainders.insert(inst.result, (args[0], divisor));
+                    }
+                    *folded_const_uses.entry(rhs).or_insert(0) += 1;
+                    continue;
+                }
                 match &inst.op {
-                    InstOp::UncheckedLoad {
-                        index,
-                        elem_stride,
-                        ..
-                    } => {
-                        if let Some(&(base_iv, k, k_val)) = local_idx_add.get(index) {
-                            if let Some(disp64) = k.checked_mul(i64::from(*elem_stride)) {
-                                if let Ok(disp) = i32::try_from(disp64) {
-                                    folded_idx_loads.insert(inst.result, (base_iv, disp));
-                                    skipped_vals.insert(*index);
-                                    // The add was already counted as folding k_val below; do not double count.
-                                    let _ = k_val;
-                                }
-                            }
+                    InstOp::Intrinsic { op, args }
+                        if args.len() == 2 && is_cmp_op(*op)
+                            && !is_val_float(args[0], &val_types) && val_types[&args[0]] != Type::BigInt =>
+                    {
+                        if single_use(&inst.result) {
+                            local_cmps.insert(inst.result, (*op, args[0], args[1]));
+                        }
+                        if matches!(op, Intrinsic::Eq | Intrinsic::Ne)
+                            && let Some(&(n, d)) = local_remainders.get(&args[0])
+                            && let Some(&r) = const_imms.get(&args[1]) && (r as u64) < d
+                        {
+                            remainder_tests.insert(args[0], (n, d, r as u64));
+                            skipped_vals.insert(args[0]);
+                            *folded_const_uses.entry(args[1]).or_insert(0) += 1;
+                        } else if const_imms.get(&args[1]).is_some_and(|&imm| i32::try_from(imm).is_ok()) {
+                            *folded_const_uses.entry(args[1]).or_insert(0) += 1;
+                        }
+                    }
+                    InstOp::Select { cond, then_val, else_val } => {
+                        if let Some(cmp) = local_cmps.remove(cond) {
+                            fused_cmps.insert(*cond, cmp);
+                            skipped_vals.insert(*cond);
+                        }
+                        if boolean_arms(*then_val, *else_val, &const_imms).is_some() {
+                            *folded_const_uses.entry(*then_val).or_insert(0) += 1;
+                            *folded_const_uses.entry(*else_val).or_insert(0) += 1;
+                        }
+                    }
+                    InstOp::SliceDataPtr { slice, .. } if single_use(&inst.result)
+                        && !indirect_payload(&val_types[slice]) =>
+                    {
+                        local_payloads.insert(inst.result, *slice);
+                    }
+                    InstOp::UncheckedLoad { base_ptr, index, elem_stride, .. }
+                    | InstOp::UncheckedStore { base_ptr, index, elem_stride, .. } => {
+                        let mut base = *base_ptr;
+                        let mut idx = *index;
+                        let mut disp = 0i32;
+                        if let Some(owner) = local_payloads.remove(base_ptr) {
+                            base = owner;
+                            disp = 16;
+                            skipped_vals.insert(*base_ptr);
+                        }
+                        if let Some(&(iv, k)) = local_idx_add.get(index)
+                            && let Ok(offset) = i32::try_from(k.wrapping_mul(i64::from(*elem_stride)).wrapping_add(i64::from(disp)))
+                        {
+                            idx = iv;
+                            disp = offset;
+                            skipped_vals.insert(*index);
+                        }
+                        if idx != *index || base != *base_ptr {
+                            folded_addresses.insert(inst.result, (base, idx, disp));
                         }
                     }
                     InstOp::LoadField { obj, offset, .. }
                         if matches!(inst.ty, Type::Int(w) if w.bits() == 64)
                             && use_counts.get(&inst.result).copied().unwrap_or(0) == 1 =>
                     {
-                        local_field_load.insert(inst.result, (*obj, (*offset as i32) + 16));
+                        local_field_load.insert(inst.result, (*obj, (*offset as i32) + aggregate_base));
                     }
                     InstOp::Intrinsic { op, args }
                         if args.len() == 2
@@ -648,9 +730,9 @@ impl X86_64Codegen {
                             && use_counts.get(&inst.result).copied().unwrap_or(0) == 1
                         {
                             if let Some(&k) = const_imms.get(&args[1]) {
-                                local_idx_add.insert(inst.result, (args[0], k, args[1]));
+                                local_idx_add.insert(inst.result, (args[0], k));
                             } else if let Some(&k) = const_imms.get(&args[0]) {
-                                local_idx_add.insert(inst.result, (args[1], k, args[0]));
+                                local_idx_add.insert(inst.result, (args[1], k));
                             }
                         }
                         if matches!(inst.ty, Type::Int(w) if w.bits() == 64)
@@ -695,6 +777,33 @@ impl X86_64Codegen {
                     _ => {}
                 }
             }
+            if let Terminator::Branch { cond, then_args, else_args, .. } = &bb.term {
+                let mut fuse = |value: ValueId| {
+                    if let Some(cmp) = local_cmps.remove(&value) {
+                        fused_cmps.insert(value, cmp);
+                        skipped_vals.insert(value);
+                    }
+                };
+                fuse(*cond);
+                if single_use(cond) && let Some(last) = bb.insts.last() && last.result == *cond
+                    && let InstOp::Select { cond: first, then_val, else_val } = last.op
+                    && boolean_arms(then_val, else_val, &const_imms).is_none()
+                {
+                    let early = if else_args.is_empty() && const_imms.get(&else_val) == Some(&0) {
+                        Some((false, then_val, else_val))
+                    } else if then_args.is_empty() && const_imms.get(&then_val) == Some(&1) {
+                        Some((true, else_val, then_val))
+                    } else {
+                        None
+                    };
+                    if let Some((on_true, second, constant)) = early {
+                        fuse(second);
+                        branch_tests.insert(*cond, (first, on_true, second));
+                        skipped_vals.insert(*cond);
+                        *folded_const_uses.entry(constant).or_insert(0) += 1;
+                    }
+                }
+            }
         }
         for (&cv, &fcount) in &folded_const_uses {
             if use_counts.get(&cv).copied().unwrap_or(0) == fcount {
@@ -702,23 +811,36 @@ impl X86_64Codegen {
             }
         }
 
+        let folded = if self.has_runtime {
+            crate::runtime_abi::fold_intrinsics(func, self.hosted_runtime, &val_types, &use_counts, &mut skipped_vals)
+        } else { HashMap::new() };
+        let strings = crate::runtime_abi::StringPlan::build(
+            func, literals, &use_counts, &mut skipped_vals,
+            &folded, self.hosted_runtime.then_some((&mut self.const_pool, self.const_base)),
+        );
+        let terminal_buffers = crate::runtime_abi::terminal_byte_buffers(func, self.hosted_runtime, &use_counts);
         let arg_regs = self.cc.arg_regs();
         let split_slices = !self.has_runtime && !func.is_closure_fn;
-        let entry_regs = if split_slices && func.params.iter().any(|(_, ty)| is_slice(ty)) { &[] } else { arg_regs };
+        let checked_text = |id, op| matches!(op, Intrinsic::StrByteLen | Intrinsic::StrByteAt) && folded.contains_key(&id);
+        let inline = |id, op, _: &[ValueId], _: &Type, _: &HashMap<ValueId, Type>| {
+            intrinsic_is_inline_x86_64(op) && !checked_text(id, op) || strings.inline.contains_key(&id)
+        };
         let mut ra = linear_scan_alloc_with_predicate(
-            func, self.cc.caller_saved_alloc(), self.cc.callee_saved(), &skipped_vals,
-            None, self.has_runtime, false, entry_regs, None,
+            func, &val_types, self.cc.caller_saved_alloc(), self.cc.callee_saved(), &mut skipped_vals,
+            Some(&inline), self.has_runtime, false, split_slices, arg_regs, None,
+            (self.hosted_runtime && !self.profile_allocations).then_some(&|v| const_imms.get(&v).map(|&n| n as u64)),
+            shadow,
         );
         for bb in &func.blocks {
             if let Terminator::Return(v) = bb.term
-                && bb.insts.last().is_some_and(|inst| inst.result == v && !matches!(inst.op, InstOp::SliceLen(_)))
+                && !skipped_vals.contains(&v) && bb.insts.last().is_some_and(|inst| inst.result == v)
                 && let Some(loc) = ra.locations.get_mut(&v)
             {
                 *loc = Location::Reg(RAX);
             }
         }
 
-        let used_registers = ra.locations.values().fold(0u16, |mask, loc| match *loc {
+        let used_registers = ra.locations.values().chain(ra.slice_lengths.values()).fold(0u16, |mask, loc| match *loc {
             Location::Reg(reg) => mask | (1 << reg),
             _ => mask,
         });
@@ -733,7 +855,7 @@ impl X86_64Codegen {
         }
         let used_cs = &saved[..count];
         let cs_bytes = (used_cs.len() as i32) * 8;
-        for loc in ra.locations.values_mut() {
+        for loc in ra.locations.values_mut().chain(ra.slice_lengths.values_mut()) {
             if let Location::StackSlot(off) = loc {
                 *off -= cs_bytes;
             }
@@ -744,6 +866,12 @@ impl X86_64Codegen {
 
         let shadow_header = std::mem::size_of::<GcShadowFrame>() as i32;
         let use_shadow_frame = self.has_runtime && !ra.gc_shadow_vals.is_empty();
+        let window = ra.allocation_window.then(|| {
+            let offset = next_slot;
+            next_slot -= 8;
+            offset
+        });
+        let entry_helper = use_shadow_frame || window.is_some();
         let shadow_count = if use_shadow_frame {
             ra.gc_shadow_count
         } else {
@@ -755,16 +883,16 @@ impl X86_64Codegen {
             next_slot = base - 8;
             for &(i, gv) in &ra.gc_shadow_vals {
                 let slot_off = base + shadow_header + (i as i32) * 8;
-                ra.locations.insert(gv, Location::StackSlot(slot_off));
+                ra.locations.entry(gv).or_insert(Location::StackSlot(slot_off));
             }
             base
         } else {
             0
         };
 
-        for &(pv, _) in &func.params {
-            if use_counts.contains_key(&pv) && !ra.locations.contains_key(&pv) && !slot_map.contains_key(&pv) {
-                slot_map.insert(pv, next_slot);
+        for (pv, ty) in &func.params {
+            if use_counts.contains_key(pv) && !ra.locations.contains_key(pv) && !(split_slices && is_slice(ty)) {
+                slot_map.insert(*pv, next_slot);
                 next_slot -= 8;
             }
         }
@@ -789,17 +917,10 @@ impl X86_64Codegen {
         let mut incoming_moves = Vec::new();
         let mut incoming_stack_args = Vec::new();
         let mut reloads = Vec::new();
-        let mut saved_len_slots = HashMap::new();
-        let mut entry_slice_lens = HashMap::new();
         let mut words = 0;
-        for &(pv, ref ty) in &func.params {
-            if !use_counts.contains_key(&pv) {
-                words += 1 + usize::from(split_slices && is_slice(ty));
-                continue;
-            }
-            let dst = loc_of(pv, &ra.locations, &slot_map);
-            if let Some(&reg) = arg_regs.get(words) {
-                if use_shadow_frame && matches!(dst, Location::Reg(r) if self.cc.caller_saved_alloc().contains(&r)) {
+        let mut assign_word = |word: usize, dst: Location| {
+            if let Some(&reg) = arg_regs.get(word) {
+                if entry_helper && matches!(dst, Location::Reg(r) if self.cc.caller_saved_alloc().contains(&r)) {
                     let slot = Location::StackSlot(next_slot);
                     next_slot -= 8;
                     incoming_moves.push((Location::Reg(reg), slot));
@@ -808,32 +929,19 @@ impl X86_64Codegen {
                     incoming_moves.push((Location::Reg(reg), dst));
                 }
             } else {
-                incoming_stack_args.push((16 + (words - arg_regs.len()) as i32 * 8, dst));
+                incoming_stack_args.push((16 + (word - arg_regs.len()) as i32 * 8, dst));
+            }
+        };
+        for (pv, ty) in &func.params {
+            if let Some(&dst) = ra.locations.get(pv) {
+                assign_word(words, dst);
+            } else if let Some(&slot) = slot_map.get(pv) {
+                assign_word(words, Location::StackSlot(slot));
             }
             words += 1;
             if split_slices && is_slice(ty) {
-                let unique_len = func.blocks.first().and_then(|bb| bb.insts.first()).filter(|inst| {
-                    matches!(inst.op, InstOp::SliceLen(v) if v == pv)
-                        && use_counts.get(&pv) == Some(&1)
-                        && !func.params.iter().any(|(v, _)| use_counts.contains_key(v) && loc_of(*v, &ra.locations, &slot_map) == loc_of(inst.result, &ra.locations, &slot_map))
-                });
-                if let Some(inst) = unique_len {
-                    entry_slice_lens.insert(pv, inst.result);
-                    let dst = loc_of(inst.result, &ra.locations, &slot_map);
-                    if let Some(&reg) = arg_regs.get(words) {
-                        incoming_moves.push((Location::Reg(reg), dst));
-                    } else {
-                        incoming_stack_args.push((16 + (words - arg_regs.len()) as i32 * 8, dst));
-                    }
-                } else {
-                    let slot = next_slot;
-                    next_slot -= 8;
-                    saved_len_slots.insert(pv, slot);
-                    if let Some(&reg) = arg_regs.get(words) {
-                        incoming_moves.push((Location::Reg(reg), Location::StackSlot(slot)));
-                    } else {
-                        incoming_stack_args.push((16 + (words - arg_regs.len()) as i32 * 8, Location::StackSlot(slot)));
-                    }
+                if let Some(&dst) = ra.slice_lengths.get(pv) {
+                    assign_word(words, dst);
                 }
                 words += 1;
             }
@@ -842,9 +950,23 @@ impl X86_64Codegen {
         let mut max_temp_bytes = if use_shadow_frame { 8usize } else { 0usize };
         let mut max_out_stack_args = 0usize;
         let mut traps = false;
-        let mut calls_runtime = use_shadow_frame;
+        let mut calls_runtime = entry_helper;
+        let mut needs_inline_save = false;
         for bb in &func.blocks {
             for inst in &bb.insts {
+                if constant_divisor(inst).is_some() || strings.inline.contains_key(&inst.result)
+                    || matches!(inst.op, InstOp::Const(SsaConst::String(_))) && skipped_vals.contains(&inst.result)
+                {
+                    continue;
+                }
+                if let InstOp::Intrinsic { op, .. } = inst.op {
+                    needs_inline_save |= match op {
+                        Intrinsic::Shl | Intrinsic::Shr => shadow.may_trap(func.id, inst),
+                        Intrinsic::IntDiv | Intrinsic::IntRem | Intrinsic::Rotl | Intrinsic::Rotr
+                        | Intrinsic::SaturatingMul => true,
+                        _ => false,
+                    };
+                }
                 if self.hosted_runtime && self.cc == CallingConv::Win64 && matches!(
                     inst.op,
                     InstOp::Const(SsaConst::FuncRef(_))
@@ -855,24 +977,19 @@ impl X86_64Codegen {
                     max_out_stack_args = 1;
                 }
                 if self.has_runtime {
-                    traps |= matches!(&inst.op,
-                        InstOp::CheckedLoad { .. } | InstOp::CheckedStore { .. } | InstOp::Expect { .. }
-                        | InstOp::Intrinsic { op: Intrinsic::IntDiv | Intrinsic::IntRem | Intrinsic::Shl
-                            | Intrinsic::Shr | Intrinsic::U32ToChar | Intrinsic::StrByteAt, .. })
-                        || matches!(&inst.op, InstOp::UncheckedLoad { elem_ty, .. }
-                            if type_is_gc_heap_ref(elem_ty) || matches!(elem_ty, Type::FrozenBuffer(_) | Type::BigInt));
+                    traps |= shadow.may_trap(func.id, inst);
                     calls_runtime |= !matches!(inst.op, InstOp::CallDirect { .. } | InstOp::CallIndirect { .. })
-                        && crate::regalloc::inst_clobbers_caller_saved(&inst.op);
+                        && crate::regalloc::inst_clobbers_caller_saved(&inst.op, &val_types);
                 }
                 let bytes = match &inst.op {
                     InstOp::AllocRecord { fields, .. }
                     | InstOp::AllocSum { fields, .. }
                     | InstOp::MakeClosure { captures: fields, .. }
                     | InstOp::MakeVau { captures: fields, .. } => (fields.len() + native_bitmap_words(fields.len())) * 8,
-                    InstOp::Intrinsic { op, args } if self.has_runtime && (!intrinsic_is_inline_x86_64(*op)
+                    InstOp::Intrinsic { op, args } if self.has_runtime && (!intrinsic_is_inline_x86_64(*op) || checked_text(inst.result, *op)
                         || args.first().is_some_and(|v| val_types.get(v) == Some(&Type::BigInt))) => {
                         calls_runtime = true;
-                        args.len() * 8
+                        folded.get(&inst.result).map_or(args, |p| &p.args).len() * 8
                     }
                     InstOp::CaptureEnv { entries } => entries.len() * 24,
                     InstOp::Operate { operands, .. } => (operands.len() + 2) * 8,
@@ -893,25 +1010,6 @@ impl X86_64Codegen {
             }
         }
 
-        // Reserve an 8-byte scratch slot only when inline ops need it (IntDiv/IntRem/Shl/Shr/Rotl/Rotr/SaturatingMul),
-        // allowing simple leaf functions to omit the frame pointer completely (`omit_frame_ptr = true`).
-        let needs_inline_save = func.blocks.iter().any(|bb| {
-            bb.insts.iter().any(|inst| {
-                matches!(
-                    inst.op,
-                    InstOp::Intrinsic {
-                        op: Intrinsic::IntDiv
-                            | Intrinsic::IntRem
-                            | Intrinsic::Shl
-                            | Intrinsic::Shr
-                            | Intrinsic::Rotl
-                            | Intrinsic::Rotr
-                            | Intrinsic::SaturatingMul,
-                        ..
-                    }
-                )
-            })
-        });
         let inline_save_rbp_off: i32 = if needs_inline_save {
             let s = next_slot;
             next_slot -= 8;
@@ -929,23 +1027,75 @@ impl X86_64Codegen {
             0
         };
 
-        let check_packed_index = |cg: &mut Self, slice: &ValueId, index: &ValueId| {
-            cg.load_val(*index, R11, &ra.locations, &slot_map);
-            if let Some(Type::Array { len, .. }) = val_types.get(slice) {
-                if const_imms.get(index).is_some_and(|&i| (i as u64) < *len) {
-                    return;
-                }
-                cg.emit_mov_ri64(R10, *len as i64);
-            } else if let Some(&len_slot) = saved_len_slots.get(slice) {
-                cg.emit_mov_rm(R10, RBP, len_slot);
+        let integer_flags = |cg: &mut Self, op, lhs, rhs| {
+            if let Some(&(n, d, r)) = remainder_tests.get(&lhs) {
+                let src = cg.load_to_reg_or(n, R11, &ra.locations, &slot_map);
+                cg.emit_remainder_test(src, d, r);
+                0x86 ^ u8::from(op == Intrinsic::Ne)
             } else {
-                cg.load_val(*slice, R10, &ra.locations, &slot_map);
-                cg.emit_mov_rm(R10, R10, 8);
+                cg.emit_integer_cmp(lhs, rhs, &const_imms, &ra.locations, &slot_map);
+                inverted_jcc_opcode(op, is_val_unsigned(lhs, &val_types)) ^ 1
             }
-            cg.emit_cmp_rr(R11, R10);
-            let ok = cg.emit_jcc_rel32_placeholder(0x82); // jb .ok
-            cg.emit_trap_call(NativeTrapCode::BoundsOutOfRange, R11, Some(R10));
-            cg.patch_rel32(ok, cg.code.len());
+        };
+        let condition = |cg: &mut Self, value: ValueId| {
+            if let Some(&(op, lhs, rhs)) = fused_cmps.get(&value) {
+                integer_flags(cg, op, lhs, rhs)
+            } else {
+                let reg = cg.load_to_reg_or(value, R10, &ra.locations, &slot_map);
+                cg.emit_test_rr(reg, reg);
+                0x85
+            }
+        };
+        let checked_address = |cg: &mut Self, slice: ValueId, index: ValueId,
+                               publish: &mut dyn FnMut(&mut Self, u8)| {
+            let idx = cg.load_to_reg_or(index, R11, &ra.locations, &slot_map);
+            let split = ra.slice_lengths.get(&slice);
+            let array = if let Type::Array { len, .. } = &val_types[&slice] { Some(*len) } else { None };
+            let base = if array.is_none() && split.is_none() {
+                let base = cg.load_to_reg_or(slice, R10, &ra.locations, &slot_map);
+                cg.emit_cmp_rm(idx, base, 8);
+                let ok = cg.emit_jcc_rel32_placeholder(0x82);
+                cg.emit_mov_rm(R10, base, 8);
+                publish(cg, RAX);
+                cg.emit_trap_call(NativeTrapCode::BoundsOutOfRange, idx, Some(R10));
+                cg.patch_rel32(ok, cg.code.len());
+                base
+            } else {
+                if !array.is_some_and(|len| const_imms.get(&index).is_some_and(|&i| (i as u64) < len)) {
+                    let length = if let Some(len) = array {
+                        cg.emit_mov_ri64(R10, len as i64);
+                        R10
+                    } else {
+                        match *split.unwrap() {
+                            Location::Reg(r) => r,
+                            Location::StackSlot(off) => {
+                                cg.emit_mov_rm(R10, RBP, off);
+                                R10
+                            }
+                        }
+                    };
+                    cg.emit_cmp_rr(idx, length);
+                    let ok = cg.emit_jcc_rel32_placeholder(0x82);
+                    publish(cg, RAX);
+                    cg.emit_trap_call(NativeTrapCode::BoundsOutOfRange, idx, Some(length));
+                    cg.patch_rel32(ok, cg.code.len());
+                }
+                cg.load_to_reg_or(slice, R10, &ra.locations, &slot_map)
+            };
+            if split.is_some() {
+                (base, idx, 0)
+            } else if indirect_payload(&val_types[&slice]) {
+                cg.emit_mov_rm(R10, base, 16);
+                (R10, idx, 0)
+            } else {
+                (base, idx, 16)
+            }
+        };
+        let unchecked_address = |cg: &mut Self, result, ptr, index| {
+            let (base, idx, disp) = folded_addresses.get(&result).copied().unwrap_or((ptr, index, 0));
+            let b = cg.load_to_reg_or(base, R10, &ra.locations, &slot_map);
+            let i = cg.load_to_reg_or(idx, R11, &ra.locations, &slot_map);
+            (b, i, disp)
         };
 
         let needs_calls = ra.has_calls || calls_runtime || traps;
@@ -1083,7 +1233,7 @@ impl X86_64Codegen {
                 if pname.is_empty() {
                     continue;
                 }
-                let loc = if !use_counts.contains_key(&pv) { DebugLoc::None } else { match loc_of(pv, &ra.locations, &slot_map) {
+                let loc = if !ra.locations.contains_key(&pv) && !slot_map.contains_key(&pv) { DebugLoc::None } else { match loc_of(pv, &ra.locations, &slot_map) {
                     Location::Reg(r) => DebugLoc::Reg(x86_64_dwarf_reg(r)),
                     Location::StackSlot(off) if !omit_frame_ptr => DebugLoc::Fbreg(i64::from(off) - 16),
                     Location::StackSlot(_) => DebugLoc::None,
@@ -1099,7 +1249,14 @@ impl X86_64Codegen {
             self.emit_mov_ri64(RAX, shadow_count as i64);
             self.emit_mov_mr(RBP, shadow_base + 8, RAX);
             self.emit_lea_rbp(arg_regs[0], shadow_base);
+        } else if window.is_some() {
+            self.emit_xor_rr(arg_regs[0], arg_regs[0]);
+        }
+        if entry_helper {
             self.emit_runtime_call(RuntimeHelper::ShadowPush);
+            if let Some(slot) = window {
+                self.emit_mov_mr(RBP, slot, RAX);
+            }
             for (src, dst) in reloads {
                 self.emit_loc_copy(dst, src);
             }
@@ -1116,9 +1273,9 @@ impl X86_64Codegen {
             for (i, &v) in args.iter().enumerate() {
                 let src = loc_of(v, &ra.locations, &slot_map);
                 if params.get(i).is_some_and(|(_, ty)| is_slice(ty)) {
-                    if let Some(&slot) = saved_len_slots.get(&v) {
+                    if let Some(&length) = ra.slice_lengths.get(&v) {
                         out.push(CallWord::new(src));
-                        out.push(CallWord::new(Location::StackSlot(slot)));
+                        out.push(CallWord::new(length));
                     } else {
                         out.push(CallWord { src, field: Some(16) });
                         out.push(CallWord { src, field: Some(8) });
@@ -1144,7 +1301,7 @@ impl X86_64Codegen {
             }
         }
         let shadow_maps = use_shadow_frame
-            .then(|| shadow_maps_with_skip(func, &ra.rpo, &ra.gc_shadow_vals, &skipped_vals, None));
+            .then(|| shadow_maps_with_skip(func, &val_types, &ra.rpo, &ra.gc_shadow_vals, &skipped_vals, Some(&inline), shadow));
         let mut shadow_patches = Vec::new();
         let mut bb_offsets: HashMap<BlockId, usize> = HashMap::new();
         let mut bb_patches: Vec<(usize, BlockId)> = Vec::new();
@@ -1158,15 +1315,50 @@ impl X86_64Codegen {
             bb_offsets.insert(bid, self.code.len());
             self.annotate(format_args!("  .bb{}:\n", bid.0));
 
+            let mut reservation = None;
             for (iidx, inst) in bb.insts.iter().enumerate() {
                 if skipped_vals.contains(&inst.result) {
                     continue;
                 }
                 let start = self.code.len();
-                if let Some(maps) = &shadow_maps {
-                    if let Some(&id) = maps.sites.get(&(bid, iidx)) {
-                        self.emit_shadow_map(shadow_base, id, &maps.masks[id], &mut shadow_patches);
+                if let Some(slot) = window && reservation.is_none()
+                    && let Some((count, done)) = self.emit_reservation(
+                        func, &bb.insts[iidx..], slot, &val_types, &ra.locations, &slot_map, ra.buffers.get(&inst.result),
+                    )
+                {
+                    reservation = Some((iidx + count, done));
+                }
+                let map = shadow_maps.as_ref().and_then(|maps| {
+                    let id = *maps.sites.get(&(bid, iidx))?;
+                    Some((id, maps.masks[id].as_slice()))
+                });
+                let cold_moves = |cg: &mut Self, load: bool| {
+                    if let Some((_, mask)) = map {
+                        for &(slot, reg) in &ra.cold_regs {
+                            if mask[slot / 64] & (1 << (slot % 64)) != 0 {
+                                let off = shadow_base + shadow_header + slot as i32 * 8;
+                                if load {
+                                    cg.emit_mov_rm(reg, RBP, off);
+                                } else {
+                                    cg.emit_mov_mr(RBP, off, reg);
+                                }
+                            }
+                        }
                     }
+                };
+                if reservation.is_some() {
+                    cold_moves(self, false);
+                }
+                let mut publish = |cg: &mut Self, scratch| {
+                    if let Some((id, mask)) = map {
+                        cg.emit_shadow_map(shadow_base, id, mask, scratch, &mut shadow_patches);
+                    }
+                };
+                let division = constant_divisor(inst);
+                if !matches!(inst.op, InstOp::Intrinsic { .. } | InstOp::CheckedLoad { .. }
+                        | InstOp::CheckedStore { .. } | InstOp::UncheckedLoad { .. })
+                {
+                    publish(self, R10);
                 }
 
                 // Memory-operand fused 64-bit ALU: `imul/add/sub dst, [obj + disp]`
@@ -1267,118 +1459,89 @@ impl X86_64Codegen {
                         }
                     },
                     InstOp::Copy(src) => {
-                        self.load_val(*src, RAX, &ra.locations, &slot_map);
-                        self.store_val(inst.result, RAX, &ra.locations, &slot_map);
+                        self.emit_loc_copy(
+                            loc_of(inst.result, &ra.locations, &slot_map),
+                            loc_of(*src, &ra.locations, &slot_map),
+                        );
+                    }
+                    InstOp::Select { .. } | InstOp::Intrinsic { .. } if tables.sites.contains_key(&inst.result) => {
+                        let (byte, table, width) = tables.sites[&inst.result];
+                        let index = self.load_to_reg_or(byte, R11, &ra.locations, &slot_map);
+                        let dst = Self::result_register(inst.result, &ra.locations);
+                        table_patches.push((self.emit_lea_rip_patchable(R10), table));
+                        self.emit_load_element_disp(dst, R10, index, &Type::Int(width), 0);
+                        self.annotate(format_args!("    movzx {}, {width:?} [.byte_table_{table} + {}*{}]\n",
+                            reg_name(dst), reg_name(index), width.bits() / 8));
+                        if dst == RAX { self.store_val(inst.result, dst, &ra.locations, &slot_map); }
                     }
                     InstOp::Select {
                         cond,
                         then_val,
                         else_val,
                     } => {
-                        let c_reg = self.load_to_reg_or(*cond, R10, &ra.locations, &slot_map);
-                        let t_reg = self.load_to_reg_or(*then_val, R11, &ra.locations, &slot_map);
-                        self.load_val(*else_val, RAX, &ra.locations, &slot_map);
-                        self.emit_test_rr(c_reg, c_reg);
-                        self.emit_cmovnz_rr(RAX, t_reg);
-                        self.store_val(inst.result, RAX, &ra.locations, &slot_map);
+                        let cc = condition(self, *cond);
+                        let dst = Self::result_register(inst.result, &ra.locations);
+                        if let Some(invert) = boolean_arms(*then_val, *else_val, &const_imms) {
+                            self.emit_setcc_zx((cc ^ u8::from(invert)) + 0x10, dst);
+                        } else {
+                            let (initial, other, cc) = if ra.locations.get(then_val) == Some(&Location::Reg(dst)) {
+                                (*then_val, *else_val, cc ^ 1)
+                            } else {
+                                (*else_val, *then_val, cc)
+                            };
+                            self.load_val(initial, dst, &ra.locations, &slot_map);
+                            let src = self.load_to_reg_or(other, R11, &ra.locations, &slot_map);
+                            self.emit_cmov_rr(cc, dst, src);
+                        }
+                        if dst == RAX { self.store_val(inst.result, dst, &ra.locations, &slot_map); }
                     }
                     InstOp::SliceLen(sv) => {
-                        if entry_slice_lens.get(sv) == Some(&inst.result) {
-                            // Already loaded directly from the incoming length register in prologue!
-                        } else if let Some(&ls) = saved_len_slots.get(sv) {
-                            self.emit_mov_rm(RAX, RBP, ls);
-                            self.store_val(inst.result, RAX, &ra.locations, &slot_map);
-                        } else {
-                            self.load_val(*sv, RAX, &ra.locations, &slot_map);
-                            self.emit_mov_rm(RAX, RAX, 8);
-                            self.store_val(inst.result, RAX, &ra.locations, &slot_map);
-                        }
+                        self.emit_payload_load(inst.result, *sv, 8, &ra.locations, &slot_map);
                     }
                     InstOp::SliceDataPtr { slice, .. } => {
-                        if saved_len_slots.contains_key(slice) || entry_slice_lens.contains_key(slice) {
-                            self.load_val(*slice, RAX, &ra.locations, &slot_map);
-                        } else if matches!(
-                            val_types.get(slice),
-                            Some(Type::FrozenBuffer(_) | Type::Slice(_) | Type::ReadSlice(_))
-                        ) {
-                            // Indirect slice/frozen descriptor `[header | len | data_ptr]`
-                            self.load_val(*slice, RAX, &ra.locations, &slot_map);
-                            self.emit_mov_rm(RAX, RAX, 16);
+                        let base = self.load_to_reg_or(*slice, R10, &ra.locations, &slot_map);
+                        let dst = Self::result_register(inst.result, &ra.locations);
+                        if indirect_payload(&val_types[slice]) {
+                            self.emit_mov_rm(dst, base, 16);
                         } else {
-                            // Inline Buffer / ScratchSlice `[header | len | elems...]`
-                            self.load_val(*slice, RAX, &ra.locations, &slot_map);
-                            self.emit_add_ri32(RAX, 16);
+                            self.emit_lea_mem(dst, base, 16);
                         }
-                        self.store_val(inst.result, RAX, &ra.locations, &slot_map);
+                        if dst == RAX { self.store_val(inst.result, dst, &ra.locations, &slot_map); }
                     }
-                    InstOp::CheckedLoad {
-                        slice,
-                        index,
-                        elem_ty,
-                    } => {
-                        check_packed_index(self, slice, index);
-
-                        // Load data pointer into R10
-                        if saved_len_slots.contains_key(slice) || entry_slice_lens.contains_key(slice) {
-                            self.load_val(*slice, R10, &ra.locations, &slot_map);
-                        } else if matches!(
-                            val_types.get(slice),
-                            Some(Type::FrozenBuffer(_) | Type::Slice(_) | Type::ReadSlice(_))
-                        ) {
-                            self.load_val(*slice, R10, &ra.locations, &slot_map);
-                            self.emit_mov_rm(R10, R10, 16);
-                        } else {
-                            self.load_val(*slice, R10, &ra.locations, &slot_map);
-                            self.emit_add_ri32(R10, 16);
-                        }
-                        self.emit_load_element(RAX, R10, R11, elem_ty);
+                    InstOp::CheckedLoad { slice, index, elem_ty } => {
+                        let (base, idx, disp) = checked_address(self, *slice, *index, &mut publish);
+                        let dst = Self::result_register(inst.result, &ra.locations);
+                        self.emit_load_element_disp(dst, base, idx, elem_ty, disp);
                         if self.has_runtime
                             && (type_is_gc_heap_ref(elem_ty)
                                 || matches!(elem_ty, Type::FrozenBuffer(_) | Type::BigInt))
                         {
-                            self.emit_test_rr(RAX, RAX);
-                            let non_null = self.emit_jcc_rel32_placeholder(0x85); // jnz
-                            self.emit_trap_call(NativeTrapCode::NullReference, RAX, None);
-                            let after = self.code.len();
-                            self.patch_rel32(non_null, after);
+                            self.emit_test_rr(dst, dst);
+                            let non_null = self.emit_jcc_rel32_placeholder(0x85);
+                            publish(self, R10);
+                            self.emit_trap_call(NativeTrapCode::NullReference, dst, None);
+                            self.patch_rel32(non_null, self.code.len());
                         }
-                        self.store_val(inst.result, RAX, &ra.locations, &slot_map);
+                        if dst == RAX { self.store_val(inst.result, dst, &ra.locations, &slot_map); }
                     }
-                    InstOp::CheckedStore {
-                        slice,
-                        index,
-                        value,
-                        elem_ty,
-                    } => {
+                    InstOp::CheckedStore { slice, index, value, elem_ty } => {
                         let stride = native_element_stride(elem_ty);
-                        check_packed_index(self, slice, index);
-
-                        if saved_len_slots.contains_key(slice) || entry_slice_lens.contains_key(slice) {
-                            self.load_val(*slice, R10, &ra.locations, &slot_map);
-                        } else if matches!(
-                            val_types.get(slice),
-                            Some(Type::Slice(_) | Type::ReadSlice(_))
-                        ) {
-                            self.load_val(*slice, R10, &ra.locations, &slot_map);
-                            self.emit_mov_rm(R10, R10, 16);
-                        } else {
-                            self.load_val(*slice, R10, &ra.locations, &slot_map);
-                            self.emit_add_ri32(R10, 16);
-                        }
-                        self.load_val(*value, RAX, &ra.locations, &slot_map);
-                        self.emit_store_element(R10, R11, stride, RAX);
-                        if self.has_runtime
-                            && val_types.get(value).is_some_and(|t| {
-                                type_is_gc_heap_ref(t)
-                                    || matches!(t, Type::Slice(_) | Type::ReadSlice(_) | Type::FrozenBuffer(_) | Type::BigInt)
-                            })
-                        {
-                            self.emit_call_arg_moves(&[*slice, *value], arg_regs, &ra.locations, &slot_map);
-                            if matches!(val_types.get(slice), Some(Type::Slice(_) | Type::ReadSlice(_))) {
-                                // Slice layout: [+24] holds the backing buffer owner for GC write barrier
-                                self.emit_mov_rm(arg_regs[0], arg_regs[0], 24);
+                        let (base, idx, disp) = checked_address(self, *slice, *index, &mut publish);
+                        if self.has_runtime && self.field_is_gc_ref(elem_ty) && val_types[value] != Type::Unit {
+                            self.emit_mov_rr(R11, idx);
+                            if disp == 0 {
+                                self.emit_mov_rr(R10, base);
+                            } else {
+                                self.emit_lea_mem(R10, base, disp);
                             }
-                            self.emit_runtime_call(RuntimeHelper::WriteBarrier);
+                            self.load_val(*value, RAX, &ra.locations, &slot_map);
+                            self.emit_store_element(R10, R11, stride, RAX, 0);
+                            let owner = self.load_to_reg_or(*slice, arg_regs[0], &ra.locations, &slot_map);
+                            let through_slice = matches!(val_types.get(slice), Some(Type::Slice(_) | Type::ReadSlice(_)));
+                            self.emit_write_barrier(owner, through_slice, Some(stride), window);
+                        } else {
+                            let src = self.load_to_reg_or(*value, RAX, &ra.locations, &slot_map);
+                            self.emit_store_element(base, idx, stride, src, disp);
                         }
                     }
                     InstOp::UncheckedLoad {
@@ -1387,12 +1550,7 @@ impl X86_64Codegen {
                         elem_ty,
                         ..
                     } => {
-                        let b_reg = self.load_to_reg_or(*base_ptr, R10, &ra.locations, &slot_map);
-                        let (eff_idx, disp) = folded_idx_loads
-                            .get(&inst.result)
-                            .copied()
-                            .unwrap_or((*index, 0));
-                        let i_reg = self.load_to_reg_or(eff_idx, R11, &ra.locations, &slot_map);
+                        let (b_reg, i_reg, disp) = unchecked_address(self, inst.result, *base_ptr, *index);
                         let dst_reg = Self::result_register(inst.result, &ra.locations);
                         self.emit_load_element_disp(dst_reg, b_reg, i_reg, elem_ty, disp);
                         if self.has_runtime
@@ -1401,6 +1559,7 @@ impl X86_64Codegen {
                         {
                             self.emit_test_rr(dst_reg, dst_reg);
                             let non_null = self.emit_jcc_rel32_placeholder(0x85); // jnz
+                            publish(self, R10);
                             self.emit_trap_call(NativeTrapCode::NullReference, dst_reg, None);
                             let after = self.code.len();
                             self.patch_rel32(non_null, after);
@@ -1416,10 +1575,9 @@ impl X86_64Codegen {
                         elem_stride,
                         ..
                     } => {
-                        let b_reg = self.load_to_reg_or(*base_ptr, R10, &ra.locations, &slot_map);
-                        let i_reg = self.load_to_reg_or(*index, R11, &ra.locations, &slot_map);
-                        self.load_val(*value, RAX, &ra.locations, &slot_map);
-                        self.emit_store_element(b_reg, i_reg, *elem_stride, RAX);
+                        let (base, idx, disp) = unchecked_address(self, inst.result, *base_ptr, *index);
+                        let src = self.load_to_reg_or(*value, RAX, &ra.locations, &slot_map);
+                        self.emit_store_element(base, idx, *elem_stride, src, disp);
                     }
                     InstOp::AllocRecord { fields, .. } if self.has_runtime => {
                         let bitmap_off = self.emit_aggregate_staging(
@@ -1428,7 +1586,7 @@ impl X86_64Codegen {
                         self.emit_mov_ri64(arg_regs[0], fields.len() as i64);
                         self.emit_lea_rbp(arg_regs[1], bitmap_off);
                         self.emit_lea_rbp(arg_regs[2], temp_buf_rbp_off);
-                        self.emit_allocation_site_arg(3, inst.origin);
+                        self.emit_constructor_site(3, func, inst);
                         self.emit_runtime_call(RuntimeHelper::AllocRecord);
                         self.store_val(inst.result, RAX, &ra.locations, &slot_map);
                     }
@@ -1440,13 +1598,12 @@ impl X86_64Codegen {
                         self.emit_mov_ri64(arg_regs[1], fields.len() as i64);
                         self.emit_lea_rbp(arg_regs[2], bitmap_off);
                         self.emit_lea_rbp(arg_regs[3], temp_buf_rbp_off);
-                        self.emit_allocation_site_arg(4, inst.origin);
+                        self.emit_constructor_site(4, func, inst);
                         self.emit_runtime_call(RuntimeHelper::AllocSum);
                         self.store_val(inst.result, RAX, &ra.locations, &slot_map);
                     }
                     InstOp::LoadField { obj, offset, .. } => {
-                        // NativeRecord layout: `[+0: header | +8: var_len | +16: field0 | ...]`
-                        self.emit_payload_load(inst.result, *obj, (*offset as i32) + 16, &ra.locations, &slot_map);
+                        self.emit_payload_load(inst.result, *obj, (*offset as i32) + aggregate_base, &ra.locations, &slot_map);
                     }
                     InstOp::StoreField {
                         obj,
@@ -1456,18 +1613,16 @@ impl X86_64Codegen {
                     } => {
                         let o_reg = self.load_to_reg_or(*obj, R10, &ra.locations, &slot_map);
                         self.load_val(*value, RAX, &ra.locations, &slot_map);
-                        self.emit_mov_mr(o_reg, (*offset as i32) + 16, RAX);
+                        self.emit_mov_mr(o_reg, (*offset as i32) + aggregate_base, RAX);
                         if self.has_runtime && *needs_write_barrier {
-                            self.emit_call_arg_moves(&[*obj, *value], arg_regs, &ra.locations, &slot_map);
-                            self.emit_runtime_call(RuntimeHelper::WriteBarrier);
+                            self.emit_write_barrier(o_reg, false, None, None);
                         }
                     }
                     InstOp::LoadTag(obj) => {
-                        // NativeSum layout: `[+0: header | +8: var_len | +16: tag | +24: field0 | ...]`
-                        self.emit_payload_load(inst.result, *obj, 16, &ra.locations, &slot_map);
+                        self.emit_payload_load(inst.result, *obj, aggregate_base, &ra.locations, &slot_map);
                     }
                     InstOp::LoadVariantField { obj, index, .. } => {
-                        self.emit_payload_load(inst.result, *obj, 24 + (*index as i32) * 8, &ra.locations, &slot_map);
+                        self.emit_payload_load(inst.result, *obj, aggregate_base + 8 + (*index as i32) * 8, &ra.locations, &slot_map);
                     }
                     InstOp::MakeClosure { func, captures } if captures.is_empty() && self.object_constants.is_some() => {
                         self.emit_object_constant(ObjectConstant::ClosureEntry(*func), inst.result, &ra.locations, &slot_map);
@@ -1726,6 +1881,7 @@ impl X86_64Codegen {
                         self.store_val(inst.result, RAX, &ra.locations, &slot_map);
                     }
                     InstOp::Intrinsic { op: Intrinsic::Eval, args } if self.has_runtime => {
+                        publish(self, R10);
                         self.emit_call_arg_moves(args, arg_regs, &ra.locations, &slot_map);
                         self.emit_lea_rbp(arg_regs[2], temp_buf_rbp_off);
                         self.emit_mov_ri64(arg_regs[3], matches!(val_types.get(&args[0]), Some(Type::Datum)) as i64);
@@ -1742,12 +1898,84 @@ impl X86_64Codegen {
                         self.load_val(args[0], RAX, &ra.locations, &slot_map);
                         self.store_val(inst.result, RAX, &ra.locations, &slot_map);
                     }
+                    InstOp::Intrinsic { op, .. } if strings.inline.contains_key(&inst.result) => {
+                        match strings.inline[&inst.result] {
+                            crate::runtime_abi::LiteralOp::Constant(n) => self.emit_mov_ri64(RAX, n as i64),
+                            crate::runtime_abi::LiteralOp::Compare(input, bytes) => {
+                                self.load_val(input, R10, &ra.locations, &slot_map);
+                                self.emit_literal_test(*op, bytes, false);
+                            }
+                            crate::runtime_abi::LiteralOp::Window { source, lo, hi, consumer } => {
+                                use crate::runtime_abi::WindowConsumer;
+                                self.load_val(source, R10, &ra.locations, &slot_map);
+                                self.load_val(lo, RAX, &ra.locations, &slot_map);
+                                self.load_val(hi, R11, &ra.locations, &slot_map);
+                                self.emit_text_window(&mut publish);
+                                match consumer {
+                                    WindowConsumer::ByteLen => self.emit_mov_rr(RAX, R11),
+                                    WindowConsumer::ByteAt(index) => {
+                                        self.load_val(index, RAX, &ra.locations, &slot_map);
+                                        self.emit_cmp_rr(RAX, R11);
+                                        let ok = self.emit_jcc_rel32_placeholder(0x82);
+                                        publish(self, R10);
+                                        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, RAX, Some(R11));
+                                        self.patch_rel32(ok, self.code.len());
+                                        self.emit_load_element_disp(RAX, R10, RAX, &inst.ty, 16);
+                                    }
+                                    WindowConsumer::Compare(bytes) => self.emit_literal_test(*op, bytes, true),
+                                }
+                            }
+                        }
+                        self.store_val(inst.result, RAX, &ra.locations, &slot_map);
+                    }
                     InstOp::Intrinsic { op, args } => {
                         let is_bigint_cmp = matches!(
                             op,
                             Intrinsic::Eq | Intrinsic::Ne | Intrinsic::Lt | Intrinsic::Le | Intrinsic::Gt | Intrinsic::Ge
                         ) && args.first().and_then(|v| val_types.get(v)) == Some(&Type::BigInt);
-                        if intrinsic_is_inline_x86_64(*op) && !is_bigint_cmp {
+                        if matches!(op, Intrinsic::ReduceOrdered | Intrinsic::ReduceFast) {
+                            let sum = crate::runtime_abi::Reduction::new(*op, &inst.ty, args, folded.get(&inst.result));
+                            let load = |cg: &mut Self, v, r| cg.load_val(v, r, &ra.locations, &slot_map);
+                            load(self, sum.source, R10);
+                            if let Some(&len) = ra.slice_lengths.get(&sum.source) {
+                                self.emit_loc_copy(Location::Reg(R11), len);
+                            } else {
+                                if let Some([lo, hi]) = sum.bounds {
+                                    self.emit_mov_rm(R10, R10, 8);
+                                    load(self, lo, RAX);
+                                    load(self, hi, R11);
+                                    self.emit_window_check(&mut publish);
+                                    self.emit_sub_rr(R11, RAX);
+                                    load(self, sum.source, R10);
+                                } else {
+                                    self.emit_mov_rm(R11, R10, 8);
+                                }
+                                let indirect = indirect_payload(&val_types[&sum.source]);
+                                if indirect { self.emit_mov_rm(R10, R10, 16); }
+                                if sum.bounds.is_some() {
+                                    self.emit_rex(true, R10, RAX, R10);
+                                    self.code.push(0x8d);
+                                    self.emit_sib_disp(R10, R10, RAX, sum.log, if indirect { 0 } else { 16 });
+                                } else if !indirect {
+                                    self.emit_add_ri8(R10, 16);
+                                }
+                            }
+                            if let Some(seed) = sum.seed { load(self, seed, RAX); }
+                            self.emit_reduction(&sum, &inst.ty);
+                            self.store_val(inst.result, RAX, &ra.locations, &slot_map);
+                        } else if let Some((_, divisor, bits)) = division {
+                            let dst = Self::result_register(inst.result, &ra.locations);
+                            self.emit_unsigned_division(
+                                loc_of(args[0], &ra.locations, &slot_map), dst, divisor, bits,
+                                *op == Intrinsic::IntRem, used_registers & (1 << RDX) != 0,
+                            );
+                            if dst == RAX { self.store_val(inst.result, dst, &ra.locations, &slot_map); }
+                        } else if is_cmp_op(*op) && !is_bigint_cmp && !is_val_float(args[0], &val_types) {
+                            let dst = Self::result_register(inst.result, &ra.locations);
+                            let cc = integer_flags(self, *op, args[0], args[1]);
+                            self.emit_setcc_zx(cc + 0x10, dst);
+                            if dst == RAX { self.store_val(inst.result, dst, &ra.locations, &slot_map); }
+                        } else if intrinsic_is_inline_x86_64(*op) && !is_bigint_cmp && !checked_text(inst.result, *op) {
                             self.emit_intrinsic(
                                 *op,
                                 args,
@@ -1758,6 +1986,7 @@ impl X86_64Codegen {
                                 &ra.locations,
                                 &slot_map,
                                 inline_save_rbp_off,
+                                &mut publish,
                             )?;
                         } else if self.has_runtime
                             && matches!(
@@ -1766,6 +1995,7 @@ impl X86_64Codegen {
                             )
                         {
                             // Hardware SSE2 128-bit SIMD for 4-lane U64/F64 vectors.
+                            publish(self, R10);
                             let extra = intrinsic_extra_info(Intrinsic::BufNewZeroed, &inst.ty, &[], &val_types);
                             let op_and_site =
                                 (Intrinsic::BufNewZeroed as u32 as u64) | (self.allocation_site(inst.origin) << 32);
@@ -1811,21 +2041,52 @@ impl X86_64Codegen {
                             ]);
                             self.store_val(inst.result, RAX, &ra.locations, &slot_map);
                         } else if self.has_runtime {
-                            if *op == Intrinsic::SliceSub {
+                            let plan = folded.get(&inst.result);
+                            let op = plan.map_or(op, |p| &p.op);
+                            let args = plan.map_or(args, |p| &p.args);
+                            let seal = (*op == Intrinsic::StrFromBytes && terminal_buffers.contains(&inst.result)).then(|| {
+                                self.load_val(args[0], RAX, &ra.locations, &slot_map);
+                                self.emit_ascii_seal()
+                            });
+                            let decimal = (self.hosted_runtime && matches!(op, Intrinsic::StrParseI64 | Intrinsic::StrParseF64)
+                                && !strings.pooled.contains_key(&args[0])).then(|| {
+                                self.emit_short_decimal(*op == Intrinsic::StrParseF64, args.len() == 3, decimals, |cg| {
+                                    cg.load_val(args[0], R10, &ra.locations, &slot_map);
+                                    if let [_, lo, hi] = args.as_slice() {
+                                        cg.load_val(*lo, RAX, &ra.locations, &slot_map);
+                                        cg.load_val(*hi, R11, &ra.locations, &slot_map);
+                                    } else {
+                                        cg.emit_mov_ri64(RAX, 0);
+                                        cg.emit_mov_rm(R11, R10, 8);
+                                    }
+                                })
+                            });
+                            let packed = crate::runtime_abi::PackedEquality::select(self.hosted_runtime && plan.is_none(), *op, args, &val_types);
+                            let identical = (packed.as_ref().is_some_and(|p| !p.float)
+                                || self.hosted_runtime && plan.is_none() && *op == Intrinsic::StrEq
+                                    && !args.iter().any(|v| strings.pooled.contains_key(v))).then(|| {
+                                self.load_val(args[0], R10, &ra.locations, &slot_map);
+                                self.load_val(args[1], R11, &ra.locations, &slot_map);
+                                self.emit_mov_ri64(RAX, 1);
+                                self.emit_cmp_rr(R10, R11);
+                                self.emit_jcc_rel32_placeholder(0x84)
+                            });
+                            publish(self, R10);
+                            if *op == Intrinsic::SliceSub && !self.hosted_runtime {
                                 self.load_val(args[0], R10, &ra.locations, &slot_map);
                                 self.emit_mov_rm(R10, R10, 8); // length
                                 self.load_val(args[1], RAX, &ra.locations, &slot_map);
                                 self.load_val(args[2], R11, &ra.locations, &slot_map);
-                                self.emit_cmp_rr(RAX, R11);
-                                let reversed = self.emit_jcc_rel32_placeholder(0x87); // ja
-                                self.emit_cmp_rr(R11, R10);
-                                let valid = self.emit_jcc_rel32_placeholder(0x86); // jbe
-                                self.patch_rel32(reversed, self.code.len());
-                                self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, R11, Some(R10));
-                                self.patch_rel32(valid, self.code.len());
+                                self.emit_window_check(&mut publish);
                             }
+                            let mut literal_tags = 0;
                             for (i, &av) in args.iter().enumerate() {
-                                self.load_val(av, RAX, &ra.locations, &slot_map);
+                                if let Some(&index) = strings.pooled.get(&av) {
+                                    literal_tags |= crate::runtime_abi::POOL_STRING << (i * 8);
+                                    self.emit_mov_ri64(RAX, index as i64);
+                                } else {
+                                    self.load_val(av, RAX, &ra.locations, &slot_map);
+                                }
                                 self.emit_mov_mr(RBP, temp_buf_rbp_off + (i as i32) * 8, RAX);
                             }
                             // The intrinsic ID uses only the low word. Put the
@@ -1834,13 +2095,23 @@ impl X86_64Codegen {
                             self.emit_mov_ri64(arg_regs[0], op_and_site as i64);
                             self.emit_mov_ri64(arg_regs[1], args.len() as i64);
                             self.emit_lea_rbp(arg_regs[2], temp_buf_rbp_off);
-                            if *op == Intrinsic::StructuralEq && !args.is_empty() {
+                            if let Some(layout) = packed {
+                                self.emit_mov_ri64(arg_regs[3], layout.encode() as i64);
+                            } else if *op == Intrinsic::StructuralEq && plan.is_none() && !args.is_empty() {
                                 self.emit_type_tag(arg_regs[3], &val_types[&args[0]], type_tags)?;
                             } else {
-                                let extra = intrinsic_extra_info(*op, &inst.ty, args, &val_types);
+                                let mut extra = literal_tags | plan.map_or_else(|| intrinsic_extra_info(*op, &inst.ty, args, &val_types), |p| p.extra);
+                                if seal.is_some() {
+                                    extra |= crate::runtime_abi::TAKE_BYTE_BUFFER;
+                                }
                                 self.emit_mov_ri64(arg_regs[3], extra as i64);
                             }
                             self.emit_runtime_call(RuntimeHelper::Intrinsic);
+                            if let Some(done) = seal.or(identical) { self.patch_rel32(done, self.code.len()); }
+                            if let Some((done, padded)) = decimal {
+                                self.patch_rel32(done, self.code.len());
+                                if let Some(padded) = padded { self.patch_rel32(padded, self.code.len()); }
+                            }
                             self.store_val(inst.result, RAX, &ra.locations, &slot_map);
                         }
                     }
@@ -1866,6 +2137,13 @@ impl X86_64Codegen {
                     }
                     op => {
                         return Err(format!("unsupported x86-64 instruction {op:?} in `{}`", func.name));
+                    }
+                }
+                if let Some((end, done)) = reservation {
+                    cold_moves(self, true);
+                    if end == iidx + 1 {
+                        self.patch_rel32(done, self.code.len());
+                        reservation = None;
                     }
                 }
                 if let Some(locations) = &mut self.locations {
@@ -1898,7 +2176,34 @@ impl X86_64Codegen {
                 }
                 Terminator::Jump { target, args } => {
                     self.emit_block_arg_moves(func, *target, args, &ra.locations, &slot_map);
-                    if Some(*target) != next {
+                    let mut complete = false;
+                    for idiom in &func.vector_idioms {
+                        if let LoopVectorIdiom::BufferTransfer { preheader, header, exit, plan } = idiom
+                            && self.has_runtime && *preheader == bid && header == target
+                        {
+                            let fallback = self.emit_buffer_transfer(plan, &ra.locations, &slot_map);
+                            self.emit_jmp_block(*exit, &bb_offsets, &mut bb_patches);
+                            for branch in fallback.into_iter().flatten() { self.patch_rel32(branch, self.code.len()); }
+                            break;
+                        }
+                        if let LoopVectorIdiom::ByteMap { preheader, header, exit, map } = idiom
+                            && *preheader == bid && header == target
+                        {
+                            let fallback = self.emit_byte_map(map, &ra.locations, &slot_map);
+                            self.emit_jmp_block(*exit, &bb_offsets, &mut bb_patches);
+                            for branch in fallback { self.patch_rel32(branch, self.code.len()); }
+                            break;
+                        }
+                        if let LoopVectorIdiom::LoopRegion { preheader, header, exit, .. } = idiom
+                            && *preheader == bid && header == target
+                            && let Some(token) = self.avx_region(func, idiom, &ra.locations, &slot_map)
+                        {
+                            self.emit_jmp_block(*exit, &bb_offsets, &mut bb_patches);
+                            complete = self.end_avx2(token);
+                            break;
+                        }
+                    }
+                    if !complete && Some(*target) != next {
                         self.emit_jmp_block(*target, &bb_offsets, &mut bb_patches);
                     }
                 }
@@ -1909,28 +2214,15 @@ impl X86_64Codegen {
                     else_bb,
                     else_args,
                 } => {
-                    let inv_jcc: u8 = if let Some(&(cmp_op, lhs, rhs)) = fused_cmps.get(cond) {
-                        let unsigned = is_val_unsigned(lhs, &val_types);
-                        let lr = self.load_to_reg_or(lhs, RAX, &ra.locations, &slot_map);
-                        if let Some(&imm) = const_imms.get(&rhs) {
-                            if (-128..=127).contains(&imm) {
-                                self.emit_cmp_ri8(lr, imm as i8);
-                            } else if (i32::MIN as i64..=i32::MAX as i64).contains(&imm) {
-                                self.emit_cmp_ri32(lr, imm as i32);
-                            } else {
-                                let rr = self.load_to_reg_or(rhs, R11, &ra.locations, &slot_map);
-                                self.emit_cmp_rr(lr, rr);
-                            }
-                        } else {
-                            let rr = self.load_to_reg_or(rhs, R11, &ra.locations, &slot_map);
-                            self.emit_cmp_rr(lr, rr);
-                        }
-                        inverted_jcc_opcode(cmp_op, unsigned)
+                    let last = if let Some(&(first, on_true, second)) = branch_tests.get(cond) {
+                        let cc = condition(self, first) ^ u8::from(!on_true);
+                        let target = if on_true { *then_bb } else { *else_bb };
+                        self.emit_jcc_block(cc, target, &bb_offsets, &mut bb_patches);
+                        second
                     } else {
-                        self.load_val(*cond, RAX, &ra.locations, &slot_map);
-                        self.emit_test_rr(RAX, RAX);
-                        0x84 // jz
+                        *cond
                     };
+                    let inv_jcc = condition(self, last) ^ 1;
 
                     // Put the next block's moves last, so its edge falls through.
                     // With neither edge adjacent, prefer a direct jcc to an
@@ -1992,7 +2284,7 @@ impl X86_64Codegen {
                 Terminator::Raise(v) => {
                     if self.has_runtime {
                         if let Some((id, mask)) = term_map {
-                            self.emit_shadow_map(shadow_base, id, mask, &mut shadow_patches);
+                            self.emit_shadow_map(shadow_base, id, mask, R10, &mut shadow_patches);
                         }
                         self.load_val(*v, arg_regs[0], &ra.locations, &slot_map);
                         self.emit_call_local(self.trampolines.raise);
@@ -2070,6 +2362,12 @@ impl X86_64Codegen {
                 self.patch_rel32(patch, base + id * bytes_per_mask);
             }
         }
+        if !tables.data.is_empty() {
+            self.code.resize(self.code.len().next_multiple_of(64), 0x90);
+            let base = self.code.len();
+            for table in tables.data { self.code.extend_from_slice(&table); }
+            for (patch, id) in table_patches { self.try_patch_rel32(patch, base + id * 256)?; }
+        }
         Ok(())
     }
 
@@ -2096,8 +2394,8 @@ impl X86_64Codegen {
                 if types.get(&field).is_some_and(|t| self.field_is_gc_ref(t)) {
                     bits |= 1 << bit;
                 }
-                self.load_val(field, RAX, locations, slots);
-                self.emit_mov_mr(RBP, base + ((word * bits_per_word + bit) * 8) as i32, RAX);
+                let src = self.load_to_reg_or(field, RAX, locations, slots);
+                self.emit_mov_mr(RBP, base + ((word * bits_per_word + bit) * 8) as i32, src);
             }
             self.emit_mov_ri64(RAX, bits as i64);
             self.emit_mov_mr(RBP, bitmap_base + (word * 8) as i32, RAX);
@@ -2141,7 +2439,10 @@ impl X86_64Codegen {
         if !self.hosted_runtime {
             return;
         }
-        let site = self.allocation_site(origin) as i64;
+        self.emit_site_token(index, self.allocation_site(origin) as i64);
+    }
+
+    fn emit_site_token(&mut self, index: usize, site: i64) {
         if self.cc != CallingConv::Win64 || index < 4 {
             self.emit_mov_ri64(self.cc.arg_regs()[index], site);
         } else {
@@ -2156,11 +2457,12 @@ impl X86_64Codegen {
         frame: i32,
         id: usize,
         mask: &[u64],
+        scratch: u8,
         patches: &mut Vec<(usize, usize)>,
     ) {
-        let patch = self.emit_lea_rip_patchable(R10);
+        let patch = self.emit_lea_rip_patchable(scratch);
         patches.push((patch, id));
-        self.emit_mov_mr(RBP, frame + std::mem::offset_of!(GcShadowFrame, live) as i32, R10);
+        self.emit_mov_mr(RBP, frame + std::mem::offset_of!(GcShadowFrame, live) as i32, scratch);
         let base = frame + std::mem::size_of::<GcShadowFrame>() as i32;
         let mut slots = Vec::new();
         for (i, &word) in mask.iter().enumerate() {
@@ -2177,15 +2479,22 @@ impl X86_64Codegen {
         });
     }
 
-    // ---- Compiler-Verified SSE2 SIMD Kernel Emitters ----
-
     fn try_emit_simd_idiom(&mut self, func: &SsaFunction) -> bool {
-        if func.vector_idioms.len() != 1 || func.vectorizable_loops.len() != 1 || func.params.len() > 2 {
+        if let [LoopVectorIdiom::VectorLoop { plan, .. }] = func.vector_idioms.as_slice() {
+            let streams = func.params.iter().take_while(|(_, ty)| is_slice(ty)).count() as u8;
+            return self.avx_plan(plan, streams) && streams == 1;
+        }
+        if func.vector_idioms.len() != 1 || func.vectorizable_loops.len() != 1 || func.params.len() > 4 {
             return false;
         }
-        let Some((first_param, Type::Slice(_) | Type::ReadSlice(_))) = func.params.first() else {
-            return false;
-        };
+        let Some((first_param, first_ty)) = func.params.first() else { return false; };
+        let string = *first_ty == Type::String;
+        if string {
+            if !matches!(func.vector_idioms[0], LoopVectorIdiom::ByteCountScan { .. }
+                | LoopVectorIdiom::ByteFindScan { .. } | LoopVectorIdiom::ByteSumReduction { .. }) {
+                return false;
+            }
+        } else if !matches!(first_ty, Type::Slice(_) | Type::ReadSlice(_)) { return false; }
         if matches!(func.vector_idioms[0], LoopVectorIdiom::U64AffineTransform { .. }) {
             return false; // The guarded transform needs the scalar body.
         }
@@ -2219,71 +2528,62 @@ impl X86_64Codegen {
                     None => return false,
                 };
                 if *clamp_negative {
-                    self.emit_sse2_clipped_qword_sum(init_val, *scale, *bias);
+                    if !self.avx_affine(None, false, init_val, *scale, *bias) {
+                        self.emit_sse2_clipped_qword_sum(init_val, *scale, *bias);
+                    }
                 } else {
-                    self.emit_sse2_packed_sum(init_val, *scale, *bias, false);
+                    self.emit_simd_input(false);
+                    if !self.avx_sum(init_val, *scale, *bias, false) {
+                        self.emit_sse2_packed_sum(init_val, *scale, *bias, false);
+                    }
                 }
                 true
             }
             LoopVectorIdiom::ByteSumReduction { slice_param, init_acc, .. }
                 if func.params.len() == 1 && first_param == slice_param => {
                 let Some(&init) = consts.get(init_acc) else { return false; };
-                self.emit_sse2_packed_sum(init as u64, 1, 0, true);
+                self.emit_simd_input(string);
+                if !self.avx_sum(init as u64, 1, 0, true) {
+                    self.emit_sse2_packed_sum(init as u64, 1, 0, true);
+                }
                 true
             }
-            LoopVectorIdiom::ByteCountScan {
-                slice_param,
-                needle,
-                init_cnt,
-                ..
-            } if first_param == slice_param => {
-                let init_val = match consts.get(init_cnt) {
-                    Some(&v) => v as u64,
-                    None => return false,
-                };
-                // Needle can be either a constant byte (1-param function) OR parameter #1 (2-param function)!
-                let needle_source = if let Some(&c) = consts.get(needle) {
-                    Some(NeedleSource::Imm(c as u8))
-                } else if func.params.len() == 2 && func.params[1].0 == *needle {
-                    let slice_words = if self.has_runtime { 1 } else { 2 };
-                    Some(NeedleSource::Reg(self.cc.arg_regs()[slice_words]))
-                } else {
-                    None
-                };
-                if let Some(ns) = needle_source {
-                    self.emit_sse2_byte_count(ns, init_val);
-                    true
-                } else {
-                    false
+            LoopVectorIdiom::ByteCountScan { .. } | LoopVectorIdiom::ByteFindScan { .. } => {
+                let regs = self.cc.arg_regs();
+                let Some((needle, result)) = byte_scan(func, &consts, regs, self.has_runtime) else { return false };
+                match needle {
+                    NeedleSource::Imm(byte) => self.emit_mov_ri64(R10, i64::from(byte)),
+                    NeedleSource::Reg(reg) => self.emit_mov_rr(R10, reg),
                 }
-            }
-            LoopVectorIdiom::ByteFindScan {
-                slice_param,
-                needle,
-                not_found,
-                ..
-            } if first_param == slice_param => {
-                let needle_source = if let Some(&c) = consts.get(needle) {
-                    Some(NeedleSource::Imm(c as u8))
-                } else if func.params.len() == 2 && func.params[1].0 == *needle {
-                    let slice_words = if self.has_runtime { 1 } else { 2 };
-                    Some(NeedleSource::Reg(self.cc.arg_regs()[slice_words]))
+                let fallback = if let ScanResult::Find { range: Some([lo, hi]), .. } = result {
+                    self.emit_cmp_rm(hi, regs[0], 8);
+                    let invalid = self.emit_jcc_rel32_placeholder(0x87);
+                    self.emit_mov_rr(R11, lo);
+                    self.emit_mov_rr(R9, hi);
+                    self.emit_cmp_rr(R11, R9);
+                    self.emit_cmov_rr(0x87, R11, R9);
+                    self.emit_lea_mem(R8, regs[0], 16);
+                    Some(invalid)
                 } else {
+                    self.emit_simd_input(string);
                     None
                 };
-                let nf_imm = consts.get(not_found).copied();
-                let nf_is_len = func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-                    i.result == *not_found
-                        && matches!(i.op, InstOp::SliceLen(s) if s == *slice_param)
+                let bounded = fallback.is_some();
+                let complete = self.begin_avx2().is_some_and(|token| {
+                    match result {
+                        ScanResult::Count(seed) => self.emit_avx2_byte_count(seed),
+                        ScanResult::Find { miss, .. } => self.emit_avx2_byte_find(miss, bounded),
+                    }
+                    self.end_avx2(token)
                 });
-                if let Some(ns) = needle_source
-                    && (nf_imm.is_some() || nf_is_len)
-                {
-                    self.emit_sse2_byte_find(ns, nf_imm);
-                    true
-                } else {
-                    false
+                if !complete {
+                    match result {
+                        ScanResult::Count(seed) => self.emit_sse2_byte_count(seed),
+                        ScanResult::Find { miss, .. } => self.emit_sse2_byte_find(miss, bounded),
+                    }
                 }
+                if let Some(invalid) = fallback { self.patch_rel32(invalid, self.code.len()); }
+                !bounded
             }
             _ => false,
         }
@@ -2321,15 +2621,7 @@ impl X86_64Codegen {
         // and also handles non-qword-aligned distances conservatively.
         let (later, earlier, later_arg) =
             if backward { (R11, R10, src_arg) } else { (R10, R11, dst_arg) };
-        self.emit_cmp_rr(later, earlier);
-        let ordered = self.emit_jcc_rel32_placeholder(0x86); // jbe
-        self.emit_sub_rr(later, earlier);
-        self.emit_rex(true, 0, 0, later);
-        self.code.extend_from_slice(&[0xC1, 0xE8 | (later & 7), 3]); // shr later, 3
-        self.emit_cmp_rr(later, RAX);
-        let overlap = self.emit_jcc_rel32_placeholder(0x82); // jb
-        self.emit_affine_slice_ptr(later, later_arg);
-        self.patch_rel32(ordered, self.code.len());
+        let overlap = self.affine_overlap_guard(later, earlier, later_arg, 3);
 
         self.emit_affine_constants(scale, bias);
 
@@ -2376,6 +2668,18 @@ impl X86_64Codegen {
         }
     }
 
+    fn affine_overlap_guard(&mut self, later: u8, earlier: u8, later_arg: u8, shift: u8) -> usize {
+        self.emit_cmp_rr(later, earlier);
+        let ordered = self.emit_jcc_rel32_placeholder(0x86);
+        self.emit_sub_rr(later, earlier);
+        self.emit_shr_ri(later, shift);
+        self.emit_cmp_rr(later, RAX);
+        let overlap = self.emit_jcc_rel32_placeholder(0x82);
+        self.emit_affine_slice_ptr(later, later_arg);
+        self.patch_rel32(ordered, self.code.len());
+        overlap
+    }
+
     fn emit_affine_slice_ptr(&mut self, reg: u8, arg: u8) {
         if self.has_runtime {
             self.emit_mov_rm(reg, arg, 16);
@@ -2411,10 +2715,22 @@ impl X86_64Codegen {
         }
     }
 
+    fn emit_sse2_splat(&mut self, xmm: u8, src: u8, log: u32) {
+        self.code.push(0x66);
+        self.emit_rex(log == 3, xmm, 0, src);
+        self.code.extend([0x0f, 0x6e, 0xc0 | (xmm << 3) | (src & 7)]);
+        if log == 3 {
+            self.emit_affine_xmm_rr(0x6c, xmm, xmm);
+        } else {
+            if log == 0 { self.emit_affine_xmm_rr(0x60, xmm, xmm); }
+            if log <= 1 { self.emit_affine_xmm_rr(0x61, xmm, xmm); }
+            self.code.extend([0x66, 0x0f, 0x70, 0xc0 | (xmm << 3) | xmm, 0]);
+        }
+    }
+
     fn emit_affine_splat(&mut self, xmm: u8, value: u64) {
         self.emit_mov_ri64(RCX, value as i64);
-        self.code.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC1 | (xmm << 3)]); // movq xmm, rcx
-        self.emit_affine_xmm_rr(0x6C, xmm, xmm); // punpcklqdq
+        self.emit_sse2_splat(xmm, RCX, 3);
     }
 
     fn emit_affine_xmm_rr(&mut self, opcode: u8, dst: u8, src: u8) {
@@ -2483,9 +2799,12 @@ impl X86_64Codegen {
     /// Materialize the memory range once at entry. Language calls (including
     /// closure adapters) pass a descriptor; standalone numeric kernels take
     /// an explicit pointer and length, each in its own argument slot.
-    fn emit_simd_slice_input(&mut self) {
+    fn emit_simd_input(&mut self, string: bool) {
         let regs = self.cc.arg_regs();
-        if self.has_runtime {
+        if string {
+            self.emit_lea_mem(R8, regs[0], 16);
+            self.emit_mov_rm(R9, regs[0], 8);
+        } else if self.has_runtime {
             self.emit_mov_rm(R8, regs[0], 16);
             self.emit_mov_rm(R9, regs[0], 8);
         } else {
@@ -2501,7 +2820,6 @@ impl X86_64Codegen {
         self.annotate(format_args!("  ; [SSE2 4x-unrolled packed {} sum reduction]\n",
             if bytes { "unsigned byte (psadbw)" } else { "qword" }));
         let group = if bytes { 64 } else { 8 };
-        self.emit_simd_slice_input();
         if bias != 0 {
             self.emit_mov_rr(R11, R9);
         }
@@ -2551,7 +2869,11 @@ impl X86_64Codegen {
             0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
         ]);
 
-        self.code.extend_from_slice(&[0x4D, 0x85, 0xC9]); // test r9, r9
+        self.emit_sum_tail(init_acc, scale, bias, bytes);
+    }
+
+    fn emit_sum_tail(&mut self, init_acc: u64, scale: u64, bias: u64, bytes: bool) {
+        self.emit_test_rr(R9,R9);
         let done = self.emit_jcc_rel32_placeholder(0x84);
         let tail = self.code.len();
         if bytes {
@@ -2567,6 +2889,10 @@ impl X86_64Codegen {
         let more = self.emit_jcc_rel32_placeholder(0x85);
         self.patch_rel32(more, tail);
         self.patch_rel32(done, self.code.len());
+        self.emit_sum_result(init_acc, scale, bias);
+    }
+
+    fn emit_sum_result(&mut self, init_acc: u64, scale: u64, bias: u64) {
         if scale != 1 {
             self.emit_imul_constant(RAX, scale);
         }
@@ -2607,7 +2933,7 @@ impl X86_64Codegen {
             self.emit_sub_rsp_imm32(16);
             self.code.extend([0xF3, 0x0F, 0x7F, 0x34, 0x24]); // movdqu [rsp], xmm6
         }
-        self.emit_simd_slice_input();
+        self.emit_simd_input(false);
         self.emit_affine_constants(scale, bias);
         self.emit_affine_xmm_rr(0xEF, acc, acc);
         self.emit_sub_ri8(R9, 2);
@@ -2654,27 +2980,12 @@ impl X86_64Codegen {
     /// Pure Baseline SSE2 2x-Unrolled `pcmpeqb + psubb + psadbw` Byte-Count Scanner (32 bytes/iter!).
     /// Achieves ~20-35 GB/s on every x86-64 CPU with ZERO branches and ZERO SSE4.2 dependency!
     /// Note: only uses Win64/SysV volatile XMM registers (`xmm0..xmm5`), so ZERO XMM saves needed!
-    fn emit_sse2_byte_count(&mut self, needle: NeedleSource, init_cnt: u64) {
+    fn emit_sse2_byte_count(&mut self, init_cnt: u64) {
         self.annotate(format_args!("  ; [SSE2 2x-unrolled pcmpeqb+psubb+psadbw byte-count scanner]\n"));
-        // Move needle byte into R10 (before touching R8/R9, because Win64 arg2 IS R8!)
-        match needle {
-            NeedleSource::Imm(b) => self.emit_mov_ri64(R10, b as i64),
-            NeedleSource::Reg(r) => self.emit_mov_rr(R10, r),
-        }
-        // R10 &= 0xFF
-        self.code.extend_from_slice(&[0x49, 0x81, 0xE2, 0xFF, 0x00, 0x00, 0x00]);
-        self.emit_simd_slice_input();
         self.emit_mov_ri64(RAX, init_cnt as i64); // rax = total count
 
-        // Broadcast needle byte in R10 into all 16 lanes of xmm5 (volatile on both Win64 & SysV!)
-        // movd xmm5, r10d ; punpcklbw xmm5, xmm5 ; punpcklwd xmm5, xmm5 ; pshufd xmm5, xmm5, 0
-        self.code.extend_from_slice(&[
-            0x66, 0x41, 0x0F, 0x6E, 0xEA, // movd xmm5, r10d
-            0x66, 0x0F, 0x60, 0xED,       // punpcklbw xmm5, xmm5
-            0x66, 0x0F, 0x61, 0xED,       // punpcklwd xmm5, xmm5
-            0x66, 0x0F, 0x70, 0xED, 0x00, // pshufd xmm5, xmm5, 0
-            0x66, 0x0F, 0xEF, 0xE4,       // pxor xmm4, xmm4 (zero register for psadbw!)
-        ]);
+        self.emit_sse2_splat(5, R10, 0);
+        self.emit_affine_xmm_rr(0xef, 4, 4);
 
         // Outer chunk loop: while r9 >= 32, process up to 127 * 32 = 4064 bytes without 8-bit lane overflow!
         let outer_loop = self.code.len();
@@ -2738,75 +3049,24 @@ impl X86_64Codegen {
         let jmp_outer = (outer_loop as i32) - ((self.code.len() + 4) as i32);
         self.code.extend_from_slice(&jmp_outer.to_le_bytes());
 
-        // Scalar tail for remaining 0..31 bytes
-        let tail_entry = self.code.len();
-        let jb_rel = (tail_entry as i32) - ((jb_tail_patch + 4) as i32);
-        self.code[jb_tail_patch..jb_tail_patch + 4].copy_from_slice(&jb_rel.to_le_bytes());
-
-        self.code.extend_from_slice(&[0x4D, 0x85, 0xC9]); // test r9, r9
-        self.code.extend_from_slice(&[0x0F, 0x84]);       // jz .done
-        let jz_done_patch = self.code.len();
-        self.code.extend_from_slice(&0i32.to_le_bytes());
-
-        let tail_loop = self.code.len();
-        // movzx ecx, byte [r8] ; xor r11d, r11d ; cmp rcx, r10 ; sete r11b ; add rax, r11 ; inc r8 ; dec r9 ; jnz tail_loop
-        self.code.extend_from_slice(&[
-            0x41, 0x0F, 0xB6, 0x08, // movzx ecx, byte [r8]
-            0x45, 0x31, 0xDB,       // xor r11d, r11d
-            0x4C, 0x39, 0xD1,       // cmp rcx, r10
-            0x41, 0x0F, 0x94, 0xC3, // sete r11b
-            0x4C, 0x01, 0xD8,       // add rax, r11
-            0x49, 0xFF, 0xC0,       // inc r8
-            0x49, 0xFF, 0xC9,       // dec r9
-        ]);
-        self.code.extend_from_slice(&[0x0F, 0x85]); // jnz tail_loop
-        let jnz_tail = (tail_loop as i32) - ((self.code.len() + 4) as i32);
-        self.code.extend_from_slice(&jnz_tail.to_le_bytes());
-
-        let done_off = self.code.len();
-        let jz_rel = (done_off as i32) - ((jz_done_patch + 4) as i32);
-        self.code[jz_done_patch..jz_done_patch + 4].copy_from_slice(&jz_rel.to_le_bytes());
-        self.code.push(0xC3); // ret
+        self.patch_rel32(jb_tail_patch, self.code.len());
+        self.emit_byte_count_tail();
+        self.emit_ret();
     }
 
     /// SSE2 16-byte-per-iteration first-index byte search (`pcmpeqb` + `pmovmskb` + `bsf`)
     /// with scalar tail and zero stack frame.
-    fn emit_sse2_byte_find(&mut self, needle: NeedleSource, not_found_imm: Option<i64>) {
+    fn emit_sse2_byte_find(&mut self, not_found_imm: Option<i64>, bounded: bool) {
         self.annotate(format_args!("  ; [SSE2 16B/iter byte-find-scan]\n"));
-        let arg_regs = self.cc.arg_regs();
-        // Load needle byte into R9 BEFORE overwriting arg regs.
-        match needle {
-            NeedleSource::Imm(b) => self.emit_mov_ri64(R9, i64::from(b)),
-            NeedleSource::Reg(r) => {
-                self.emit_mov_rr(R9, r);
-                self.code.extend_from_slice(&[0x49, 0x81, 0xE1, 0xFF, 0x00, 0x00, 0x00]); // and r9, 0xff
-            }
-        }
-        // Extract (ptr -> R10, len -> R8).
-        if self.has_runtime {
-            let s = arg_regs[0];
-            self.emit_mov_rm(R10, s, 16); // data_ptr
-            self.emit_mov_rm(R8, s, 8); // len
-        } else {
-            self.emit_mov_rr(R10, arg_regs[0]);
-            self.emit_mov_rr(R8, arg_regs[1]);
-        }
-        // Splat needle byte in R9 into all 16 lanes of xmm1.
-        self.code.extend_from_slice(&[
-            0x66, 0x41, 0x0F, 0x6E, 0xC9, // movd xmm1, r9d
-            0x66, 0x0F, 0x60, 0xC9,       // punpcklbw xmm1, xmm1
-            0x66, 0x0F, 0x61, 0xC9,       // punpcklwd xmm1, xmm1
-            0x66, 0x0F, 0x70, 0xC9, 0x00, // pshufd xmm1, xmm1, 0
-        ]);
-        self.emit_xor_rr(RAX, RAX); // i = 0
-        // 16-byte SIMD loop while (len - i) >= 16
+        self.emit_sse2_splat(1, R10, 0);
+        if bounded { self.emit_mov_rr(RAX, R11); } else { self.emit_xor_rr(RAX, RAX); }
         let vec_loop = self.code.len();
-        self.emit_mov_rr(R11, R8);
+        self.emit_mov_rr(R11, R9);
         self.emit_sub_rr(R11, RAX);
         self.emit_cmp_ri8(R11, 16);
         let to_tail = self.emit_jcc_rel32_placeholder(0x82); // jb .tail
         self.code.extend_from_slice(&[
-            0xF3, 0x41, 0x0F, 0x6F, 0x04, 0x02, // movdqu xmm0, [r10 + rax]
+            0xF3, 0x41, 0x0F, 0x6F, 0x04, 0x00,
             0x66, 0x0F, 0x74, 0xC1,             // pcmpeqb xmm0, xmm1
             0x66, 0x0F, 0xD7, 0xD0,             // pmovmskb edx, xmm0
             0x85, 0xD2,                         // test edx, edx
@@ -2825,30 +3085,13 @@ impl X86_64Codegen {
             0xC3,             // ret
         ]);
 
-        // .tail: scalar byte scan for remaining < 16 bytes
         self.patch_rel32(to_tail, self.code.len());
-        let tail_loop = self.code.len();
-        self.emit_cmp_rr(RAX, R8);
-        let not_found_jmp = self.emit_jcc_rel32_placeholder(0x83); // jae .not_found
-        self.code.extend_from_slice(&[
-            0x41, 0x0F, 0xB6, 0x14, 0x02, // movzx edx, byte [r10 + rax]
-            0x44, 0x39, 0xCA,             // cmp edx, r9d
-        ]);
-        let found_tail = self.emit_jcc_rel32_placeholder(0x84); // je .ret
-        self.code.extend_from_slice(&[0x48, 0xFF, 0xC0]); // inc rax
-        self.code.push(0xE9);
-        let tback = (tail_loop as i32) - ((self.code.len() + 4) as i32);
-        self.code.extend_from_slice(&tback.to_le_bytes());
-
-        // .not_found:
-        self.patch_rel32(not_found_jmp, self.code.len());
+        let found_tail = self.emit_byte_find_tail();
         if let Some(imm) = not_found_imm {
             self.emit_mov_ri64(RAX, imm);
-        } else {
-            self.emit_mov_rr(RAX, R8);
         }
         self.patch_rel32(found_tail, self.code.len());
-        self.code.push(0xC3);
+        self.emit_ret();
     }
 
     // ---- Sound Rideau-Serpette-Leroy Parallel Moves (arbitrary cycle lengths!) ----
@@ -3025,6 +3268,94 @@ impl X86_64Codegen {
         }
     }
 
+    fn emit_remainder_test(&mut self, src: u8, divisor: u64, residue: u64) {
+        let shift = divisor.trailing_zeros();
+        let odd = divisor >> shift;
+        let mut inverse = odd;
+        for _ in 0..5 {
+            inverse = inverse.wrapping_mul(2u64.wrapping_sub(odd.wrapping_mul(inverse)));
+        }
+        if residue == 0 {
+            self.emit_mov_ri64(RAX, inverse as i64);
+            self.emit_imul_rr(RAX, src);
+        } else {
+            if let Ok(offset) = i32::try_from(residue.wrapping_neg() as i64) {
+                self.emit_lea_mem(RAX, src, offset);
+            } else {
+                self.emit_mov_ri64(RAX, residue.wrapping_neg() as i64);
+                self.emit_add_rr(RAX, src);
+            }
+            self.emit_imul_constant(RAX, inverse);
+        }
+        if shift != 0 {
+            self.code.extend_from_slice(&[0x48, 0xc1, 0xc8, shift as u8]);
+            self.annotate(format_args!("    ror rax, {shift}\n"));
+        }
+        let limit = (u64::MAX - residue) / divisor;
+        if let Ok(imm) = i32::try_from(limit) {
+            self.emit_cmp_ri32(RAX, imm);
+        } else {
+            self.emit_mov_ri64(R10, limit as i64);
+            self.emit_cmp_rr(RAX, R10);
+        }
+    }
+
+    fn emit_unsigned_division(
+        &mut self, mut dividend: Location, dst: u8, divisor: u64, bits: u32, remainder: bool, rdx_used: bool,
+    ) {
+        let shift = divisor.ilog2();
+        if divisor.is_power_of_two() {
+            self.emit_loc_copy(Location::Reg(dst), dividend);
+            if remainder {
+                self.emit_mov_ri64(R10, (divisor - 1) as i64);
+                self.emit_and_rr(dst, R10);
+            } else if shift != 0 {
+                self.emit_shr_ri(dst, shift as u8);
+            }
+            return;
+        }
+
+        let scale = 1u128 << (bits + shift);
+        let floor = (scale / u128::from(divisor)) as u64;
+        let residue = (scale % u128::from(divisor)) as u64;
+        let round_up = divisor - residue <= 1 << shift;
+        let multiplier = floor + u64::from(round_up);
+        let quotient = if bits == 64 {
+            if rdx_used {
+                self.emit_mov_rr(R11, RDX);
+                if dividend == Location::Reg(RDX) { dividend = Location::Reg(R11); }
+            }
+            self.emit_loc_copy(Location::Reg(RAX), dividend);
+            self.emit_mov_ri64(R10, multiplier as i64);
+            self.emit_mul_rax(R10);
+            if !round_up {
+                self.emit_add_rr(RAX, R10);
+                self.code.extend_from_slice(&[0x48, 0x83, 0xD2, 0]);
+                self.annotate(format_args!("    add rax, r10\n    adc rdx, 0\n"));
+            }
+            self.emit_shr_ri(RDX, shift as u8);
+            RDX
+        } else {
+            self.emit_loc_copy(Location::Reg(R11), dividend);
+            if !round_up { self.emit_add_ri8(R11, 1); }
+            self.emit_imul_constant(R11, multiplier);
+            self.emit_shr_ri(R11, (bits + shift) as u8);
+            R11
+        };
+        if remainder {
+            self.emit_imul_constant(quotient, divisor);
+            let target = if dst == quotient { RAX } else { dst };
+            self.emit_loc_copy(Location::Reg(target), dividend);
+            self.emit_sub_rr(target, quotient);
+            self.emit_mov_rr(dst, target);
+        } else {
+            self.emit_mov_rr(dst, quotient);
+        }
+        if bits == 64 && rdx_used && dst != RDX {
+            self.emit_mov_rr(RDX, R11);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_intrinsic(
         &mut self,
@@ -3037,12 +3368,25 @@ impl X86_64Codegen {
         locs: &HashMap<ValueId, Location>,
         slots: &HashMap<ValueId, i32>,
         inline_save_rbp_off: i32,
+        publish: &mut impl FnMut(&mut Self, u8),
     ) -> Result<(), String> {
         let width = match ty { Type::Int(width) => *width, _ => IntWidth::I64 };
         let bits = i64::from(width.bits());
         if args.len() == 2 {
             let result = Self::result_register(dst, locs);
-            // Immediate fast paths for Add / Sub / Mul / Cmp / Shl / Shr!
+            if op == Intrinsic::StrByteAt {
+                let base = self.load_to_reg_or(args[0], R10, locs, slots);
+                let idx = self.load_to_reg_or(args[1], R11, locs, slots);
+                self.emit_cmp_rm(idx, base, 8);
+                let ok = self.emit_jcc_rel32_placeholder(0x82);
+                self.emit_mov_rm(R10, base, 8);
+                publish(self, RAX);
+                self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, idx, Some(R10));
+                self.patch_rel32(ok, self.code.len());
+                self.emit_load_element_disp(result, base, idx, ty, 16);
+                if result == RAX { self.store_val(dst, result, locs, slots); }
+                return Ok(());
+            }
             if let Some(&imm) = const_imms.get(&args[1]) {
                 if (i32::MIN as i64..=i32::MAX as i64).contains(&imm) {
                     match op {
@@ -3093,22 +3437,13 @@ impl X86_64Codegen {
                             if result == RAX { self.store_val(dst, RAX, locs, slots); }
                             return Ok(());
                         }
-                        Intrinsic::Shl if (0..bits).contains(&imm) => {
-                            self.load_val(args[0], RAX, locs, slots);
-                            self.code.extend_from_slice(&[0x48, 0xC1, 0xE0, imm as u8]); // shl rax, imm8
-                            self.normalize_int(RAX, width);
-                            self.store_val(dst, RAX, locs, slots);
-                            return Ok(());
-                        }
-                        Intrinsic::Shr if (0..bits).contains(&imm) => {
-                            self.load_val(args[0], RAX, locs, slots);
-                            let subop = if is_val_unsigned(args[0], val_types) {
-                                0xE8 // shr rax, imm8
-                            } else {
-                                0xF8 // sar rax, imm8
-                            };
-                            self.code.extend_from_slice(&[0x48, 0xC1, subop, imm as u8]);
-                            self.store_val(dst, RAX, locs, slots);
+                        Intrinsic::Shl | Intrinsic::Shr if (0..bits).contains(&imm) => {
+                            self.load_val(args[0], result, locs, slots);
+                            let ext = if op == Intrinsic::Shl { 0xE0 } else if width.is_signed() { 0xF8 } else { 0xE8 };
+                            self.emit_rex(true, 0, 0, result);
+                            self.code.extend_from_slice(&[0xC1, ext | (result & 7), imm as u8]);
+                            if op == Intrinsic::Shl { self.normalize_int(result, width); }
+                            if result == RAX { self.store_val(dst, result, locs, slots); }
                             return Ok(());
                         }
                         _ => {}
@@ -3166,6 +3501,7 @@ impl X86_64Codegen {
                     // Checked division: trap on divisor == 0 and signed MIN / -1!
                     self.emit_test_rr(rhs, rhs);
                     let nz_patch = self.emit_jcc_rel32_placeholder(0x85); // jnz .ok
+                    publish(self, R10);
                     self.emit_trap_call(NativeTrapCode::DivByZero, rhs, None);
                     let nz_off = self.code.len();
                     self.patch_rel32(nz_patch, nz_off);
@@ -3175,6 +3511,7 @@ impl X86_64Codegen {
                         self.emit_mov_ri64(R10, i64::MIN >> (64 - bits));
                         self.emit_cmp_rr(RAX, R10);
                         let not_min = self.emit_jcc_rel32_placeholder(0x85); // jne .ok
+                        publish(self, R10);
                         self.emit_trap_call(NativeTrapCode::SignedOverflow, RAX, None);
                         let ok_off = self.code.len();
                         self.patch_rel32(not_m1, ok_off);
@@ -3202,6 +3539,7 @@ impl X86_64Codegen {
                 Intrinsic::Shl | Intrinsic::Shr => {
                     self.emit_cmp_ri8(rhs, bits as i8);
                     let ok_patch = self.emit_jcc_rel32_placeholder(0x82); // jb .ok (unsigned < operand width)
+                    publish(self, R10);
                     self.emit_trap_call(NativeTrapCode::ShiftOutOfRange, rhs, None);
                     let ok_off = self.code.len();
                     self.patch_rel32(ok_patch, ok_off);
@@ -3257,41 +3595,6 @@ impl X86_64Codegen {
                         Intrinsic::Ge => self.emit_setcc_zx(0x93, RAX), // setae
                         _ => {}
                     }
-                }
-                Intrinsic::StrByteAt => {
-                    // Bounds-checked string byte access: `[s + 8] = byte_len`, `[s + 16 + i] = byte`!
-                    self.emit_mov_rm(R10, RAX, 8);
-                    self.emit_cmp_rr(rhs, R10);
-                    let ok_patch = self.emit_jcc_rel32_placeholder(0x82); // jb .ok
-                    self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, rhs, Some(R10));
-                    let ok_off = self.code.len();
-                    self.patch_rel32(ok_patch, ok_off);
-                    self.emit_add_ri32(RAX, 16);
-                    self.emit_movzx_r_sib8(RAX, RAX, rhs);
-                }
-                Intrinsic::Eq => {
-                    self.emit_cmp_rr(RAX, rhs);
-                    self.emit_setcc_zx(0x94, RAX);
-                }
-                Intrinsic::Ne => {
-                    self.emit_cmp_rr(RAX, rhs);
-                    self.emit_setcc_zx(0x95, RAX);
-                }
-                Intrinsic::Lt => {
-                    self.emit_cmp_rr(RAX, rhs);
-                    self.emit_setcc_zx(if unsigned { 0x92 } else { 0x9C }, RAX);
-                }
-                Intrinsic::Le => {
-                    self.emit_cmp_rr(RAX, rhs);
-                    self.emit_setcc_zx(if unsigned { 0x96 } else { 0x9E }, RAX);
-                }
-                Intrinsic::Gt => {
-                    self.emit_cmp_rr(RAX, rhs);
-                    self.emit_setcc_zx(if unsigned { 0x97 } else { 0x9F }, RAX);
-                }
-                Intrinsic::Ge => {
-                    self.emit_cmp_rr(RAX, rhs);
-                    self.emit_setcc_zx(if unsigned { 0x93 } else { 0x9D }, RAX);
                 }
                 Intrinsic::FAdd | Intrinsic::FSub | Intrinsic::FMul | Intrinsic::FDiv => {
                     let is_f32 = *ty == Type::Float(FloatWidth::F32);
@@ -3441,8 +3744,7 @@ impl X86_64Codegen {
                         if unsigned {
                             self.emit_mov_mr(RBP, inline_save_rbp_off, RDX);
                             // mul rhs (RDX:RAX = RAX * rhs; CF=OF=1 iff RDX != 0)
-                            self.emit_rex(true, 0, 0, rhs);
-                            self.code.extend_from_slice(&[0xF7, 0xE0 | (rhs & 7)]);
+                            self.emit_mul_rax(rhs);
                             let ok = self.emit_jcc_rel32_placeholder(0x83); // jae/jnc .ok
                             self.emit_mov_ri64(RAX, -1); // u64::MAX
                             self.patch_rel32(ok, self.code.len());
@@ -3488,6 +3790,21 @@ impl X86_64Codegen {
             }
             self.store_val(dst, RAX, locs, slots);
         } else if args.len() == 1 {
+            if matches!(op, Intrinsic::StrByteLen | Intrinsic::CellGet) {
+                self.emit_payload_load(dst, args[0], 8, locs, slots);
+                return Ok(());
+            }
+            if op == Intrinsic::IntCast {
+                let result = Self::result_register(dst, locs);
+                self.load_val(args[0], result, locs, slots);
+                if !matches!(val_types[&args[0]], Type::Int(src) if src.bits() <= width.bits()
+                    && (src.is_signed() == width.is_signed() || (!src.is_signed() && src.bits() < width.bits())))
+                {
+                    self.normalize_int(result, width);
+                }
+                if result == RAX { self.store_val(dst, RAX, locs, slots); }
+                return Ok(());
+            }
             self.load_val(args[0], RAX, locs, slots);
             match op {
                 Intrinsic::IntNeg => {
@@ -3501,77 +3818,12 @@ impl X86_64Codegen {
                 Intrinsic::BoolNot => {
                     self.code.extend_from_slice(&[0x48, 0x83, 0xF0, 0x01]);
                 }
-                Intrinsic::IntCast => self.normalize_int(RAX, width),
-                Intrinsic::Clz => {
+                Intrinsic::Clz | Intrinsic::Ctz | Intrinsic::Popcnt => {
                     let src_bits = match val_types.get(&args[0]) {
                         Some(Type::Int(w)) => w.bits(),
                         _ => 64,
                     };
-                    if src_bits < 64 {
-                        self.emit_mov_ri64(R10, (u64::MAX >> (64 - src_bits)) as i64);
-                        self.emit_and_rr(RAX, R10);
-                    }
-                    self.emit_test_rr(RAX, RAX);
-                    let is_zero = self.emit_jcc_rel32_placeholder(0x84); // jz .zero
-                    self.code.extend_from_slice(&[0x48, 0x0F, 0xBD, 0xC0]); // bsr rax, rax
-                    self.code.extend_from_slice(&[0x48, 0x83, 0xF0, 63]); // xor rax, 63
-                    let adj = 64 - src_bits;
-                    if adj > 0 {
-                        self.emit_sub_ri8(RAX, adj as i8);
-                    }
-                    self.code.push(0xE9);
-                    let done = self.code.len();
-                    self.code.extend_from_slice(&0i32.to_le_bytes());
-                    self.patch_rel32(is_zero, self.code.len());
-                    self.emit_mov_ri64(RAX, i64::from(src_bits));
-                    self.patch_rel32(done, self.code.len());
-                }
-                Intrinsic::Ctz => {
-                    let src_bits = match val_types.get(&args[0]) {
-                        Some(Type::Int(w)) => w.bits(),
-                        _ => 64,
-                    };
-                    if src_bits < 64 {
-                        self.emit_mov_ri64(R10, (u64::MAX >> (64 - src_bits)) as i64);
-                        self.emit_and_rr(RAX, R10);
-                    }
-                    self.code.extend_from_slice(&[0x4C, 0x0F, 0xBC, 0xD0]); // bsf r10, rax
-                    self.emit_mov_ri64(RAX, i64::from(src_bits));
-                    self.code.extend_from_slice(&[0x49, 0x0F, 0x45, 0xC2]); // cmovnz rax, r10
-                }
-                Intrinsic::Popcnt => {
-                    // Baseline x86-64 SWAR Hamming weight (zero SSE4.2 POPCNT dependency).
-                    let src_bits = match val_types.get(&args[0]) {
-                        Some(Type::Int(w)) => w.bits(),
-                        _ => 64,
-                    };
-                    if src_bits < 64 {
-                        self.emit_mov_ri64(R10, (u64::MAX >> (64 - src_bits)) as i64);
-                        self.emit_and_rr(RAX, R10);
-                    }
-                    // x = x - ((x >> 1) & 0x5555_5555_5555_5555)
-                    self.emit_mov_rr(R10, RAX);
-                    self.code.extend_from_slice(&[0x49, 0xD1, 0xEA]); // shr r10, 1
-                    self.emit_mov_ri64(R11, 0x5555_5555_5555_5555u64 as i64);
-                    self.emit_and_rr(R10, R11);
-                    self.emit_sub_rr(RAX, R10);
-                    // x = (x & 0x3333...) + ((x >> 2) & 0x3333...)
-                    self.emit_mov_rr(R10, RAX);
-                    self.code.extend_from_slice(&[0x49, 0xC1, 0xEA, 2]); // shr r10, 2
-                    self.emit_mov_ri64(R11, 0x3333_3333_3333_3333u64 as i64);
-                    self.emit_and_rr(RAX, R11);
-                    self.emit_and_rr(R10, R11);
-                    self.emit_add_rr(RAX, R10);
-                    // x = (x + (x >> 4)) & 0x0F0F...
-                    self.emit_mov_rr(R10, RAX);
-                    self.code.extend_from_slice(&[0x49, 0xC1, 0xEA, 4]); // shr r10, 4
-                    self.emit_add_rr(RAX, R10);
-                    self.emit_mov_ri64(R11, 0x0F0F_0F0F_0F0F_0F0Fu64 as i64);
-                    self.emit_and_rr(RAX, R11);
-                    // (x * 0x0101...) >> 56
-                    self.emit_mov_ri64(R11, 0x0101_0101_0101_0101u64 as i64);
-                    self.emit_imul_rr(RAX, R11);
-                    self.code.extend_from_slice(&[0x48, 0xC1, 0xE8, 56]); // shr rax, 56
+                    self.emit_bit_count(op, src_bits);
                 }
                 Intrinsic::IntToFloat => {
                     let is_f32 = *ty == Type::Float(FloatWidth::F32);
@@ -3882,12 +4134,9 @@ impl X86_64Codegen {
                     self.emit_cmp_ri32(R10, 0x800);
                     let ok = self.emit_jcc_rel32_placeholder(0x83); // jae .ok
                     self.patch_rel32(too_big, self.code.len());
+                    publish(self, R10);
                     self.emit_trap_call(NativeTrapCode::InvalidUnicodeScalar, RAX, None);
                     self.patch_rel32(ok, self.code.len());
-                }
-                Intrinsic::CellGet | Intrinsic::StrByteLen => {
-                    // Both Cell `[+8: val]` and String `[+8: byte_len]` store value at +8!
-                    self.emit_mov_rm(RAX, RAX, 8);
                 }
                 other => {
                     return Err(format!("unsupported inline x86-64 unary intrinsic {other:?}"));
@@ -4089,6 +4338,17 @@ impl X86_64Codegen {
         self.code.extend_from_slice(&(rel as i32).to_le_bytes());
     }
 
+    fn emit_window_check(&mut self, publish: &mut impl FnMut(&mut Self, u8)) {
+        self.emit_cmp_rr(RAX, R11);
+        let reversed = self.emit_jcc_rel32_placeholder(0x87);
+        self.emit_cmp_rr(R11, R10);
+        let valid = self.emit_jcc_rel32_placeholder(0x86);
+        self.patch_rel32(reversed, self.code.len());
+        publish(self, RAX);
+        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, R11, Some(R10));
+        self.patch_rel32(valid, self.code.len());
+    }
+
     fn emit_trap_call(&mut self, code: NativeTrapCode, detail_reg: u8, context_reg: Option<u8>) {
         if self.has_runtime {
             let arg_regs = self.cc.arg_regs();
@@ -4226,10 +4486,26 @@ impl X86_64Codegen {
         self.annotate(format_args!("    cmp {}, {imm}\n", reg_name(lhs)));
     }
 
-    fn emit_cmovnz_rr(&mut self, dst: u8, src: u8) {
+    fn emit_integer_cmp(&mut self, lhs: ValueId, rhs: ValueId, constants: &HashMap<ValueId, i64>,
+                        locs: &HashMap<ValueId, Location>, slots: &HashMap<ValueId, i32>) {
+        let a = self.load_to_reg_or(lhs, RAX, locs, slots);
+        match constants.get(&rhs).and_then(|&n| i32::try_from(n).ok()) {
+            Some(0) => self.emit_test_rr(a, a),
+            Some(n @ -128..=127) => self.emit_cmp_ri8(a, n as i8),
+            Some(n) => self.emit_cmp_ri32(a, n),
+            None => {
+                let b = self.load_to_reg_or(rhs, R11, locs, slots);
+                self.emit_cmp_rr(a, b);
+            }
+        }
+    }
+
+    fn emit_cmov_rr(&mut self, cc: u8, dst: u8, src: u8) {
+        const SUFFIX: [&str; 16] = ["o", "no", "b", "ae", "e", "ne", "be", "a",
+            "s", "ns", "p", "np", "l", "ge", "le", "g"];
         self.emit_rex(true, dst, 0, src);
-        self.code.extend_from_slice(&[0x0F, 0x45, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
-        self.annotate(format_args!("    cmovnz {}, {}\n", reg_name(dst), reg_name(src)));
+        self.code.extend_from_slice(&[0x0F, cc - 0x40, 0xC0 | ((dst & 7) << 3) | (src & 7)]);
+        self.annotate(format_args!("    cmov{} {}, {}\n", SUFFIX[(cc & 15) as usize], reg_name(dst), reg_name(src)));
     }
 
     fn emit_mov_rr(&mut self, dst: u8, src: u8) {
@@ -4329,10 +4605,6 @@ impl X86_64Codegen {
         }
     }
 
-    fn emit_load_element(&mut self, dst: u8, base: u8, index: u8, ty: &Type) {
-        self.emit_load_element_disp(dst, base, index, ty, 0);
-    }
-
     fn emit_load_element_disp(&mut self, dst: u8, base: u8, index: u8, ty: &Type, disp: i32) {
         let signed = matches!(ty, Type::Int(w) if w.is_signed());
         let stride = native_element_stride(ty);
@@ -4389,38 +4661,12 @@ impl X86_64Codegen {
         self.annotate(format_args!("    sub {}, [{} + ({disp})]\n", reg_name(dst), reg_name(base)));
     }
 
-    fn emit_store_element(&mut self, base: u8, index: u8, stride: u32, src: u8) {
-        match stride {
-            1 => self.emit_mov_sib8_r(base, index, src),
-            2 | 4 => {
-                if stride == 2 {
-                    self.code.push(0x66);
-                }
-                self.emit_rex(false, src, index, base);
-                self.code.push(0x89);
-                self.emit_sib(src, base, index, stride.trailing_zeros() as u8);
-            }
-            8 => self.emit_mov_sib64_r(base, index, 3, src),
-            _ => unreachable!("invalid native element stride"),
-        }
-    }
-
-    fn emit_movzx_r_sib8(&mut self, dst: u8, base: u8, idx: u8) {
-        self.emit_rex(true, dst, idx, base);
-        self.code.extend_from_slice(&[0x0F, 0xB6]);
-        self.emit_sib(dst, base, idx, 0);
-    }
-
-    fn emit_mov_sib64_r(&mut self, base: u8, idx: u8, scale: u8, src: u8) {
-        self.emit_rex(true, src, idx, base);
-        self.code.push(0x89);
-        self.emit_sib(src, base, idx, scale);
-    }
-
-    fn emit_mov_sib8_r(&mut self, base: u8, idx: u8, src: u8) {
-        self.emit_rex(false, src, idx, base);
-        self.code.push(0x88);
-        self.emit_sib(src, base, idx, 0);
+    fn emit_store_element(&mut self, base: u8, index: u8, stride: u32, src: u8, disp: i32) {
+        debug_assert!(matches!(stride, 1 | 2 | 4 | 8));
+        if stride == 2 { self.code.push(0x66); }
+        self.emit_rex(stride == 8 || (stride == 1 && (4..8).contains(&src)), src, index, base);
+        self.code.push(if stride == 1 { 0x88 } else { 0x89 });
+        self.emit_sib_disp(src, base, index, stride.trailing_zeros() as u8, disp);
     }
 
     fn emit_sib(&mut self, reg: u8, base: u8, idx: u8, scale: u8) {
@@ -4457,6 +4703,18 @@ impl X86_64Codegen {
         self.emit_rex(true, src, 0, dst);
         self.code.push(0x29);
         self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
+    }
+
+    fn emit_shr_ri(&mut self, dst: u8, shift: u8) {
+        self.emit_rex(true, 0, 0, dst);
+        self.code.extend_from_slice(&[0xC1, 0xE8 | (dst & 7), shift]);
+        self.annotate(format_args!("    shr {}, {shift}\n", reg_name(dst)));
+    }
+
+    fn emit_mul_rax(&mut self, src: u8) {
+        self.emit_rex(true, 0, 0, src);
+        self.code.extend_from_slice(&[0xF7, 0xE0 | (src & 7)]);
+        self.annotate(format_args!("    mul {}\n", reg_name(src)));
     }
 
     fn emit_imul_rr(&mut self, dst: u8, src: u8) {
@@ -4504,6 +4762,85 @@ impl X86_64Codegen {
         self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
     }
 
+    fn emit_text_window(&mut self, publish: &mut impl FnMut(&mut Self, u8)) {
+        let boundary = |cg: &mut Self, reg| {
+            cg.emit_rex(false, 7, reg, R10);
+            cg.code.push(0x80);
+            cg.emit_sib_disp(7, R10, reg, 0, 16);
+            cg.code.push(0xc0);
+            cg.annotate(format_args!("    cmp byte [r10+{}+16], -64\n", reg_name(reg)));
+        };
+        self.emit_cmp_rr(RAX, R11);
+        let reversed = self.emit_jcc_rel32_placeholder(0x87);
+        self.emit_cmp_rm(R11, R10, 8);
+        let past = self.emit_jcc_rel32_placeholder(0x87);
+        let at_end = self.emit_jcc_rel32_placeholder(0x84);
+        boundary(self, R11);
+        let split = self.emit_jcc_rel32_placeholder(0x8c);
+        self.patch_rel32(at_end, self.code.len());
+        self.emit_cmp_rr(RAX, R11);
+        let empty = self.emit_jcc_rel32_placeholder(0x84);
+        boundary(self, RAX);
+        let valid = self.emit_jcc_rel32_placeholder(0x8d);
+        for failure in [reversed, past, split] { self.patch_rel32(failure, self.code.len()); }
+        self.emit_mov_rm(R10, R10, 8);
+        publish(self, RAX);
+        self.emit_trap_call(NativeTrapCode::BoundsOutOfRange, R11, Some(R10));
+        self.patch_rel32(empty, self.code.len());
+        self.patch_rel32(valid, self.code.len());
+        self.emit_sub_rr(R11, RAX);
+        self.emit_add_rr(R10, RAX);
+    }
+
+    fn emit_literal_test(&mut self, op: Intrinsic, bytes: &[u8], window: bool) {
+        let equal = matches!(op, Intrinsic::StrEq | Intrinsic::StructuralEq);
+        let nonnull = (equal && !window).then(|| {
+            self.emit_cmp_ri8(R10, 1);
+            self.emit_jcc_rel32_placeholder(0x82)
+        });
+        if !window { self.emit_mov_rm(R11, R10, 8); }
+        if matches!(op, Intrinsic::StrIndexOf | Intrinsic::StrContains) {
+            let contains = op == Intrinsic::StrContains;
+            if bytes.is_empty() { self.emit_mov_ri64(RAX, i64::from(contains)); }
+            else { self.emit_literal_search(bytes, contains); }
+            return;
+        }
+        self.emit_cmp_ri8(R11, bytes.len() as i8);
+        if !bytes.is_empty() {
+            let guard = self.emit_jcc_rel32_placeholder(if equal { 0x85 } else { 0x82 });
+            let base = if op == Intrinsic::StrEndsWith {
+                self.emit_add_rr(R10, R11);
+                16 - bytes.len() as i32
+            } else { 16 };
+            let mut mismatch = None;
+            for (off, word) in crate::runtime_abi::literal_words(bytes) {
+                if off != 0 { mismatch = Some(self.emit_jcc_rel32_placeholder(0x85)); }
+                if word.len() == 8 {
+                    self.emit_mov_ri64(R11, i64::from_le_bytes(word.try_into().unwrap()));
+                    self.emit_cmp_rm(R11, R10, base + off);
+                } else {
+                    if word.len() == 2 { self.code.push(0x66); }
+                    self.emit_rex(false, 0, 0, R10);
+                    self.code.push(if word.len() == 1 { 0x80 } else { 0x81 });
+                    self.emit_modrm_disp(7, R10, base + off);
+                    self.code.extend_from_slice(word);
+                    self.annotate(format_args!("    cmp {} bytes [r10 + {}], {word:x?}\n", word.len(), base + off));
+                }
+            }
+            if let Some(at) = mismatch { self.patch_rel32(at, self.code.len()); }
+            self.patch_rel32(guard, self.code.len());
+        }
+        if let Some(at) = nonnull { self.patch_rel32(at, self.code.len()); }
+        self.emit_setcc_zx(0x94, RAX);
+    }
+
+    fn emit_cmp_rm(&mut self, lhs: u8, base: u8, disp: i32) {
+        self.emit_rex(true, lhs, 0, base);
+        self.code.push(0x3B);
+        self.emit_modrm_disp(lhs, base, disp);
+        self.annotate(format_args!("    cmp {}, [{} + ({disp})]\n", reg_name(lhs), reg_name(base)));
+    }
+
     fn emit_cmp_rr(&mut self, a: u8, b: u8) {
         self.emit_rex(true, b, 0, a);
         self.code.push(0x39);
@@ -4517,7 +4854,7 @@ impl X86_64Codegen {
     }
 
     fn emit_setcc_zx(&mut self, cc_op2: u8, dst: u8) {
-        self.emit_rex(false, 0, 0, dst);
+        self.emit_rex((4..8).contains(&dst), 0, 0, dst);
         self.code.extend_from_slice(&[0x0F, cc_op2, 0xC0 | (dst & 7)]);
         self.emit_rex(true, dst, 0, dst);
         self.code
@@ -4630,15 +4967,22 @@ pub(crate) fn patch_runtime_calls_rel32(
     Ok(())
 }
 
-enum NeedleSource {
-    Imm(u8),
-    Reg(u8),
-}
-
 fn loc_of(v: ValueId, locs: &HashMap<ValueId, Location>, slots: &HashMap<ValueId, i32>) -> Location {
     locs.get(&v)
         .copied()
         .unwrap_or_else(|| Location::StackSlot(*slots.get(&v).unwrap_or(&-8)))
+}
+
+fn boolean_arms(t: ValueId, f: ValueId, constants: &HashMap<ValueId, i64>) -> Option<bool> {
+    match (*constants.get(&t)?, *constants.get(&f)?) {
+        (1, 0) => Some(false),
+        (0, 1) => Some(true),
+        _ => None,
+    }
+}
+
+fn indirect_payload(ty: &Type) -> bool {
+    matches!(ty, Type::FrozenBuffer(_) | Type::Slice(_) | Type::ReadSlice(_))
 }
 
 fn is_cmp_op(op: Intrinsic) -> bool {
@@ -4665,14 +5009,7 @@ pub(crate) fn intrinsic_extra_info(
     match op {
         Intrinsic::BufNew | Intrinsic::BufNewZeroed => {
             if let Type::Buffer(elem) | Type::Array { elem, .. } = ret_ty {
-                let stride = native_element_stride(elem) as u64;
-                let is_ref = type_is_gc_heap_ref(elem) as u64;
-                let is_float = matches!(**elem, Type::Float(_)) as u64;
-                let is_signed = matches!(**elem, Type::Int(w) if w.is_signed()) as u64;
-                let is_standalone_ref = (is_ref != 0
-                    || matches!(**elem, Type::Slice(_) | Type::ReadSlice(_) | Type::FrozenBuffer(_) | Type::BigInt))
-                    as u64;
-                stride | (is_ref << 8) | (is_float << 9) | (is_signed << 10) | (is_standalone_ref << 11)
+                crate::runtime_abi::buffer_layout(elem)
             } else {
                 8
             }
@@ -4785,6 +5122,10 @@ pub(crate) fn intrinsic_extra_info(
                 1
             }
         }
+        Intrinsic::StrConcat => args.iter().enumerate().fold(0, |tags, (i, value)| {
+            let ty = &val_types[value];
+            if *ty == Type::String { tags } else { tags | (flisp_ir::native_type_tag(ty) << (8 * i)) }
+        }),
         Intrinsic::StrFromBytes => args
             .first()
             .and_then(|v| val_types.get(v))
@@ -4801,15 +5142,6 @@ pub(crate) fn intrinsic_extra_info(
             } else {
                 8
             }
-        }
-        Intrinsic::ReduceOrdered | Intrinsic::ReduceFast => {
-            let container_tag = args
-                .first()
-                .and_then(|v| val_types.get(v))
-                .map(flisp_ir::native_type_tag)
-                .unwrap_or(28);
-            let elem_tag = flisp_ir::native_type_tag(ret_ty);
-            (container_tag & 0xFF) | ((elem_tag & 0xFF) << 8)
         }
         _ => 0,
     }

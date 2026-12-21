@@ -21,6 +21,7 @@ use crate::pe::{
 };
 use crate::runtime_abi::{ConstPoolBase, ModuleConstPool, NativeTrapCode, RuntimeHelper, RuntimeSymbols};
 use crate::trampolines::emit_x86_64_restore;
+use crate::x86_64::cpu;
 use crate::x86_64::{
     CallingConv, PeUnwindInfo, R8, R9, R10, R11, R12, R13, R14, R15, RAX, RBP, RBX, RCX, RDI, RDX,
     RSI, RSP, X86_64Codegen, patch_runtime_calls_rel32,
@@ -198,12 +199,17 @@ impl WindowsRuntime {
     }
 
     pub(crate) fn patch_helper(
-        &self,
+        &mut self,
         text: &mut [u8],
         code_base: usize,
         offset: usize,
         id: u8,
     ) -> Result<(), String> {
+        if id == cpu::CPU_SLOT {
+            cpu::validate_cpu_load(text, offset)?;
+            self.patches.push((code_base + offset, WinPatchTarget::Bss(BSS_RT_TABLE)));
+            return Ok(());
+        }
         let helper = RuntimeHelper::from_id(id)
             .ok_or_else(|| format!("unknown native runtime helper {id}"))?;
         if matches!(
@@ -262,7 +268,7 @@ pub(crate) fn build_standalone_managed_windows_pe(
     functions: &HashSet<FuncId>,
     debug: Option<DebugSources<'_>>,
 ) -> Result<Vec<u8>, String> {
-    let (mut full_text, rt) = start_windows_text();
+    let (mut full_text, mut rt) = start_windows_text();
     let user_base_off = full_text.len();
 
     let mut cg = X86_64Codegen::new_relocatable_runtime(CallingConv::Win64, ConstPoolBase::default());
@@ -274,6 +280,9 @@ pub(crate) fn build_standalone_managed_windows_pe(
         &mut flisp_ir::NativeTypeTags::with_context(type_defs, syms),
     )?;
     patch_runtime_calls_rel32(&mut compiled.code, user_base_off, &compiled.runtime_fixups, &rt.syms)?;
+    for site in compiled.cpu_fixups {
+        rt.patch_helper(&mut compiled.code, user_base_off, site, cpu::CPU_SLOT)?;
+    }
 
     let init_target = module
         .entry_func
@@ -6537,7 +6546,8 @@ fn emit_x86_64_windows_runtime() -> (Vec<u8>, WindowsRuntime) {
     mov_mr(&mut c, R14, 8, R15); // [page+8] = os_size
     xor_rr(&mut c, RAX, RAX);
     mov_mr(&mut c, R14, 16, RAX); // [page+16] = globals_node (0 if global_count == 0)
-    mov_mr(&mut c, R14, 24, RAX); // [page+24] = padding
+    emit_rip_load(&mut c, &mut patches, RAX, WinPatchTarget::Bss(BSS_RT_TABLE));
+    mov_mr(&mut c, R14, cpu::FLJX_CPU_OFFSET, RAX);
     // Allocate dedicated per-image RW GC-traced globals_node if global_count > 0
     c.extend_from_slice(&[0x41, 0x8B, 0x75, 0x14]); // mov esi, [r13+20] (global_count)
     test_rr(&mut c, RSI, RSI);
@@ -6723,7 +6733,10 @@ fn emit_x86_64_windows_runtime() -> (Vec<u8>, WindowsRuntime) {
     align16(&mut c);
     let rt_init_table_off = c.len();
     patch_rel32(&mut c, init_rt_table_call, rt_init_table_off);
+    c.push(0x53);
+    cpu::emit_cpu_probe(&mut c);
     emit_rip_lea(&mut c, &mut patches, R10, WinPatchTarget::Bss(BSS_RT_TABLE));
+    mov_mr(&mut c, R10, i32::from(cpu::CPU_SLOT) * 8, R11);
     for id in 1u8..=34 {
         if let Some(h) = RuntimeHelper::from_id(id) {
             emit_lea_text_local(&mut c, RAX, h.address(&syms));
@@ -6732,7 +6745,7 @@ fn emit_x86_64_windows_runtime() -> (Vec<u8>, WindowsRuntime) {
     }
     emit_lea_text_local(&mut c, RAX, rt_clone_bigint);
     mov_mr(&mut c, R10, (crate::eval_image::FLJX_HELPER_CLONE_BIGINT as i32) * 8, RAX);
-    c.push(0xC3);
+    c.extend_from_slice(&[0x5b, 0xc3]);
 
     // Build per-helper Win64 SEH unwind descriptors covering the embedded runtime `[0..c.len())`.
     // Each entry's end_offset extends up to the next distinct runtime entry so every PC inside
@@ -6774,7 +6787,7 @@ fn emit_x86_64_windows_runtime() -> (Vec<u8>, WindowsRuntime) {
         (rm_dir_win_off, 18, false, 1024, vec![(1, RBX), (2, RDI), (3, RSI), (5, R12), (7, R13), (9, R14), (11, R15)]),
         (rt_intrinsic, 25, true, 48, vec![(2, RBX), (3, RDI), (4, RSI), (6, R12), (8, R13), (10, R14), (12, R15)]),
         (rt_unsupported, 0, false, 0, Vec::new()),
-        (rt_init_table_off, 0, false, 0, Vec::new()),
+        (rt_init_table_off, 1, false, 0, vec![(1, RBX)]),
     ];
     rt_entries.sort_by_key(|e| e.0);
     rt_entries.dedup_by_key(|e| e.0);

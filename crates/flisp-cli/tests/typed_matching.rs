@@ -199,6 +199,204 @@ fn compile(src: &str) -> (SsaModule, DiagnosticBag) {
 }
 
 #[test]
+fn virtual_sums_keep_loop_payloads_rooted_and_variant_lanes_distinct() {
+    let source = r#"
+        (data State Empty (Count I64) (Live String I64))
+        (defn advance ((n I64) (s String)) I64
+          (loop ((i n) (state Empty) (score 0i64))
+            (if (= i 0) score
+                (begin
+                  (gc-collect!)
+                  (match state
+                    (Empty (recur (- i 1) (Count i) score))
+                    ((Count x) (recur (- i 1) (Live s x) (+ score x)))
+                    ((Live text x)
+                      (if (identical? text s)
+                          (recur (- i 1) Empty (+ score x))
+                          (raise "lost payload identity"))))))))
+        (defn main () I64 (advance 6 (string-concat "owned" " text")))
+    "#;
+    let result = run(source);
+    assert!(matches!(result, Ok(Value::I64(18))), "{result:?}");
+    let (ssa, _) = compile(source);
+    let f = ssa.functions.iter().find(|f| f.name == "advance").unwrap();
+    assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
+        InstOp::AllocSum { .. } | InstOp::LoadTag(_) | InstOp::LoadVariantField { .. })));
+}
+
+#[test]
+fn recursive_optional_producer_preserves_single_evaluation_and_literal_identity() {
+    let result = run(r#"
+        (data Lookup Missing (Found String))
+        (defn lookup ((n I64) (visits (Cell I64)) (s String)) Lookup
+          (cell-set! visits (+ 1 (cell-get visits)))
+          (if (= n 0) (Found s)
+              (if (< n 0) Missing (lookup (- n 1) visits s))))
+        (defn main () Bool
+          (let* ((visits (cell 0)) (s "payload") (a (lookup 10 visits s)))
+            (gc-collect!)
+            (match a
+              (Missing false)
+              ((Found text) (and (identical? s text) (= (cell-get visits) 11))))))
+    "#);
+    assert!(matches!(result, Ok(Value::Bool(true))), "{result:?}");
+}
+
+#[test]
+fn escaping_aliases_keep_fresh_identity_and_share_one_materialization() {
+    let result = run(r#"
+        (data Packet Missing (Full String))
+        (defn save ((take Bool) (s String) (dst (Buffer Packet))) Bool
+          (let ((x (if take (Full s) Missing)))
+            (if take
+                (begin
+                  (buffer-set! dst 0usize x)
+                  (gc-collect!)
+                  (buffer-set! dst 1usize x)
+                  true)
+                (match x (Missing true) ((Full _) false)))))
+        (defn main () Bool
+          (let ((dst (make-buffer 2usize Missing)) (s "one"))
+            (save true s dst)
+            (let ((a (buffer-ref dst 0usize)) (b (buffer-ref dst 1usize)))
+              (save false s dst)
+              (save true s dst)
+              (and (identical? a b)
+                   (not (identical? a (buffer-ref dst 0usize)))
+                   (match a (Missing false) ((Full text) (identical? text s)))))))
+    "#);
+    assert!(matches!(result, Ok(Value::Bool(true))), "{result:?}");
+}
+
+#[test]
+fn inactive_slice_lanes_stay_guarded_in_zero_and_nonzero_trip_loops() {
+    let source = r#"
+        (data Input Absent (Present (ReadSlice I64)))
+        (defn total ((take Bool) (s (ReadSlice I64)) (n I64)) I64
+          (let ((input (if take (Present s) Absent)))
+            (loop ((i n) (acc 0i64))
+              (if (= i 0) acc
+                  (match input
+                    (Absent (recur (- i 1) (+ acc 1)))
+                    ((Present xs)
+                      (if (> (length xs) 0usize)
+                          (recur (- i 1) (+ acc (ref xs 0usize)))
+                          acc)))))))
+        (defn main () I64
+          (let ((xs (buffer->read-slice (make-buffer 1usize 20i64))))
+            (+ (total false xs 0) (+ (total false xs 2) (total true xs 2)))))
+    "#;
+    let result = run(source);
+    assert!(matches!(result, Ok(Value::I64(42))), "{result:?}");
+    let (ssa, _) = compile(source);
+    let total = ssa.functions.iter().find(|f| f.name == "total").unwrap();
+    assert!(!total.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, InstOp::AllocSum { .. })));
+}
+
+#[test]
+fn distinct_nominal_payloads_at_one_index_keep_their_own_layout_and_identity() {
+    let source = r#"
+        (record First (text String))
+        (record Second (pad I64) (text String))
+        (data Choice (Left First) (Right Second))
+        (defn read ((c Bool) (a First) (b Second)) String
+          (let ((value (if c (Left a) (Right b))))
+            (gc-collect!)
+            (match value
+              ((Left x) (if (identical? a x) (First-text x) (raise "wrong first")))
+              ((Right y) (if (identical? b y) (Second-text y) (raise "wrong second"))))))
+        (defn main () Bool
+          (let ((a (make-First "alpha")) (b (make-Second 7 "beta")))
+            (and (string=? (read true a b) "alpha") (string=? (read false a b) "beta"))))
+    "#;
+    let result = run(source);
+    assert!(matches!(result, Ok(Value::Bool(true))), "{result:?}");
+    let (ssa, _) = compile(source);
+    let read = ssa.functions.iter().find(|f| f.name == "read").unwrap();
+    assert!(!read.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
+        InstOp::AllocSum { .. } | InstOp::LoadTag(_) | InstOp::LoadVariantField { .. })));
+}
+
+#[test]
+fn wide_loop_join_keeps_late_reference_lane_live_across_collection() {
+    let names = (0..65).map(|i| format!("x{i}")).collect::<Vec<_>>();
+    fn add(names: &[String]) -> String {
+        if let [name] = names {
+            return name.clone();
+        }
+        let (left, right) = names.split_at(names.len() / 2);
+        format!("(+ {} {})", add(left), add(right))
+    }
+    let sum = add(&names);
+    let source = format!(r#"
+        (data Row Blank (Wide {} String))
+        (defn scan ((n I64)) I64
+          (loop ((i 0i64) (row Blank))
+            (if (= i n)
+                (begin
+                  (gc-collect!)
+                  (match row
+                    (Blank -1)
+                    ((Wide {} last)
+                      (if (string=? last "late lane") {sum} (raise "lost late payload")))))
+                (recur (+ i 1) (Wide {} (string-concat "late" " lane"))))))
+        (defn main () I64 (+ (scan 0) (scan 2)))
+    "#, "I64 ".repeat(names.len()), names.join(" "), "n ".repeat(names.len()));
+    let result = run(&source);
+    assert!(matches!(result, Ok(Value::I64(129))), "{result:?}");
+    let (ssa, _) = compile(&source);
+    let scan = ssa.functions.iter().find(|f| f.name == "scan").unwrap();
+    assert!(!scan.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
+        InstOp::AllocSum { .. } | InstOp::LoadTag(_) | InstOp::LoadVariantField { .. })));
+}
+
+#[test]
+fn multishot_reentry_publishes_the_same_pre_capture_sum() {
+    let result = run(r#"
+        (data Packet Missing (Full String))
+        (defn publish ((dst (Cell Packet)) (x Packet)) Bool
+          (let ((same (identical? (cell-get dst) x)))
+            (cell-set! dst x)
+            same))
+        (defn main () I64
+          (let ((dst (cell Missing)) (saved (cell (box 0))))
+            (with-delimiter
+              (let* ((x (Full (string-concat "shared" " payload")))
+                     (i (call/cc (fn ((k (Continuation I64))) I64 (cell-set! saved (box k)) 0))))
+                (gc-collect!)
+                (if (< i 3)
+                    (let ((same (publish dst x)))
+                      (if (if same (> i 0) (= i 0))
+                          ((expect (Continuation I64) (cell-get saved)) (+ i 1))
+                          -1))
+                    (match x (Missing -2) ((Full s) (if (string=? s "shared payload") i -3))))))))
+    "#);
+    assert!(matches!(result, Ok(Value::I64(3))), "{result:?}");
+}
+
+#[test]
+fn repeated_borrowed_sum_projections_share_loads_across_collection() {
+    let source = r#"
+        (data Packet Missing (Full String))
+        (defn inspect ((x Packet)) Bool
+          (match x
+            (Missing false)
+            ((Full s)
+              (begin
+                (gc-collect!)
+                (match x (Missing false) ((Full t) (identical? s t)))))))
+        (defn main () Bool (inspect (Full (string-concat "kept" " text"))))
+    "#;
+    let result = run(source);
+    assert!(matches!(result, Ok(Value::Bool(true))), "{result:?}");
+    let (ssa, _) = compile(source);
+    let inspect = ssa.functions.iter().find(|f| f.name == "inspect").unwrap();
+    let ops = || inspect.blocks.iter().flat_map(|b| &b.insts).map(|i| &i.op);
+    assert_eq!(ops().filter(|op| matches!(op, InstOp::LoadTag(_))).count(), 1);
+    assert_eq!(ops().filter(|op| matches!(op, InstOp::LoadVariantField { .. })).count(), 1);
+}
+
+#[test]
 fn nested_redundancy_is_reported_and_tag_and_payload_loads_are_shared() {
     let (ssa, diags) = compile(r#"
         (record Pair (left Bool) (right Bool))

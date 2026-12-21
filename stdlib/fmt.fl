@@ -1,13 +1,9 @@
 ; Flisp Standard Library — Formatting Helpers (O(n) hex, binary, lists, key-value)
 (module std::fmt
   (import std::vec (Vec vec-len vec-get))
-  (import std::text_internal (text-add copy-string-range! copy-string-bytes! join-three join-strings))
+  (import std::text_internal (text-add hex-nib copy-string-range! copy-string-bytes! join-three join-strings))
   (import std::protocol (Display to-string))
   (export u64->hex i64->hex u64->bin f64->fixed fmt-bigint fmt-kv fmt-vec fmt-template)
-
-  (defn hex-nibble ((n U64)) U8
-    (let ((b (as-u8 n)))
-      (if (< b 10u8) (+ 48u8 b) (+ 87u8 b))))
 
   (defn hex-magnitude ((v U64) (neg Bool)) String
     (if (= v 0u64)
@@ -22,7 +18,7 @@
           (loop ((cur v) (pos size))
             (if (> cur 0u64)
                 (begin
-                  (buffer-set! out (- pos 1usize) (hex-nibble (bit-and cur 15u64)))
+                  (buffer-set! out (- pos 1usize) (hex-nib (as-usize (bit-and cur 15u64))))
                   (recur (shr cur 4u32) (- pos 1usize)))
                 (bytes->string out))))))
 

@@ -1,3 +1,5 @@
+mod feedback;
+mod shapes;
 pub mod heap;
 pub mod immix;
 pub mod nursery;
@@ -11,4 +13,5 @@ pub use object::{
     header_space,
 };
 pub use scratch::{ScratchArena, ScratchMark};
+pub use shapes::{NativeBitmap, inline_shape};
 pub use stats::{GcStats, PauseSummary};

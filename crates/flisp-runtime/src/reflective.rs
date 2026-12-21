@@ -3,7 +3,7 @@ use crate::value::RuntimeError;
 use flisp_common::{DiagnosticBag, EffectRow, EffectSet, OriginId, OriginTable, SourceMap, Span};
 use flisp_expand::Expander;
 use flisp_ir::{BindingId, IntWidth, Intrinsic, Type, TypedEnvBinding, TypedExpr, TypedExprKind, TypedLiteral, TypedParam};
-use flisp_opt::monomorphize_module;
+use flisp_opt::monomorph::NominalSeed;
 use flisp_syntax::{ScopeSet, Syntax, SyntaxKind};
 use flisp_types::TypeChecker;
 
@@ -52,7 +52,17 @@ impl NativeRuntime {
             name: entry.symbol_id,
             ty: entry.ty.clone(),
         }).collect();
-        self.next_eval_binding += 1 + bindings.len() as u32;
+        let mut cursor = base + 1 + bindings.len() as u32;
+        let seed = NominalSeed::new(&self.eval_type_defs, &self.eval_instances)
+            .map_err(|message| RuntimeError::InvalidSyntax(message.into()))?;
+        let mut declarations = self.eval_type_defs[..seed.declaration_count()].to_vec();
+        let mut restore = |id: &mut flisp_ir::TypeId, args: &mut Vec<Type>| {
+            if let Some((original, params)) = self.eval_instances.get(id) {
+                *id = *original;
+                args.clone_from(params);
+            }
+        };
+        for def in &mut declarations { def.map_field_applications(&mut restore); }
         let sources = SourceMap::new();
         let mut local_origins = OriginTable::new();
         let (sources, origins) = match &mut self.source_provenance {
@@ -63,20 +73,19 @@ impl NativeRuntime {
         let core = Expander::expand_reflective(
             &syntax,
             &bindings,
-            &self.eval_type_defs,
+            &declarations,
             &self.eval_type_functions,
             &self.eval_protocol_defs,
-            &mut self.next_eval_binding,
+            &mut cursor,
             &mut self.syms,
             origins,
             &mut diags,
         ).map_err(RuntimeError::BindingNotExposed)?;
-        let def_id = BindingId(self.next_eval_binding);
-        self.next_eval_binding += 1;
+        let def_id = BindingId(cursor);
         let name = self.syms.intern("__native_eval");
         let module = flisp_ir::CoreModule {
             id: flisp_ir::ModuleId(999), name, imports: vec![], exports: vec![],
-            type_defs: self.eval_type_defs.clone(),
+            type_defs: declarations,
             type_functions: self.eval_type_functions.clone(),
             protocol_defs: self.eval_protocol_defs.clone(),
             protocol_impls: self.eval_protocol_impls.clone(),
@@ -87,20 +96,61 @@ impl NativeRuntime {
         };
         let mut checker = TypeChecker::new();
         for binding in &bindings {
-            checker.seed_binding(binding.lookup_id, binding.ty.clone());
+            seed.check_concrete(&binding.ty, &self.eval_type_defs)
+                .map_err(|message| RuntimeError::InvalidSyntax(message.into()))?;
+            let mut ty = binding.ty.clone();
+            ty.map_applications(&mut restore);
+            checker.seed_binding(binding.lookup_id, ty);
         }
         let mut typed = checker.check_module(&module, &self.syms, &mut diags).module;
-        if !diags.has_errors() {
-            monomorphize_module(&mut typed, &mut self.syms, &mut diags);
-        }
         if diags.has_errors() {
-            return Err(RuntimeError::InvalidSyntax(diags.render_all(
-                sources, Some(origins), Some(&self.syms),
-            )));
+            return Err(RuntimeError::InvalidSyntax(diags.render_all(sources, Some(origins), Some(&self.syms))));
         }
-        let def = typed.defs.iter_mut().find(|d| d.id == def_id).ok_or_else(|| {
-            RuntimeError::InvalidSyntax("runtime eval result must have a concrete type".into())
-        })?;
+        let installed = self.eval_type_defs.len();
+        let report = seed.specialize_eval(
+            &mut typed, &mut self.syms, &mut diags, std::mem::take(&mut self.eval_type_defs),
+        );
+        let lowered = if diags.has_errors() {
+            Err(RuntimeError::InvalidSyntax(diags.render_all(sources, Some(origins), Some(&self.syms))))
+        } else if let Some(def) = typed.defs.iter_mut().find(|d| d.id == def_id) {
+            Self::wrap_eval_entry(def, name, env_param, bindings);
+            let (ssa, _, _) = if self.continuation_traces.is_some() {
+                self.optimization.lower_debug(&mut typed, &mut self.syms, origins)
+            } else {
+                self.optimization.lower(&mut typed, &mut self.syms)
+            };
+            Ok(ssa)
+        } else {
+            Err(RuntimeError::InvalidSyntax("runtime eval result must have a concrete type".into()))
+        };
+        let loaded = lowered.and_then(|mut ssa| {
+            let profiling = self.register_allocation_sites(&mut ssa, &typed.type_defs);
+            let module = self.load_native_ssa(&ssa, profiling)?;
+            let entry = self.modules[module].fn_ptr("__native_eval")
+                .ok_or_else(|| RuntimeError::Internal("missing native eval entry".into()))?;
+            Ok((module, entry))
+        });
+        self.eval_type_defs = typed.type_defs;
+        let result = loaded.and_then(|(module, entry)| {
+            if let Some(init_ptr) = self.modules[module].fn_ptr("__module_init") {
+                self.invoke_top_level(module, init_ptr, 0, 0)?;
+            }
+            Ok(EvalEntry::Code(entry))
+        });
+        if result.is_ok() {
+            if !report.instances.is_empty() {
+                std::sync::Arc::make_mut(&mut self.eval_instances).extend(report.instances);
+            }
+            self.next_eval_binding = cursor + 1;
+        } else {
+            self.eval_type_defs.truncate(installed);
+        }
+        result
+    }
+
+    fn wrap_eval_entry(
+        def: &mut flisp_ir::TypedDef, name: flisp_common::SymbolId, env_param: BindingId, bindings: Vec<TypedEnvBinding>,
+    ) {
         let span = def.init.span;
         let origin = def.init.origin;
         let make = |kind, ty, effects| TypedExpr { kind, ty, effects, is_tail: false, span, origin };
@@ -137,19 +187,6 @@ impl NativeRuntime {
             params: vec![TypedParam { id: env_param, name, ty: Type::Environment, span }],
             ret_ty: Type::Any, effect_row: effects, body: Box::new(body),
         }, def.ty.clone(), EffectSet::ALLOC);
-        let (mut ssa, _, _) = if self.continuation_traces.is_some() {
-            self.optimization.lower_debug(&mut typed, &mut self.syms, origins)
-        } else {
-            self.optimization.lower(&mut typed, &mut self.syms)
-        };
-        let profiling = self.register_allocation_sites(&mut ssa, &typed.type_defs);
-        let module = self.load_native_ssa(&ssa, profiling)?;
-        if let Some(init_ptr) = self.modules[module].fn_ptr("__module_init") {
-            self.invoke_top_level(0, init_ptr, 0, 0)?;
-        }
-        let entry = self.modules[module].fn_ptr("__native_eval")
-            .ok_or_else(|| RuntimeError::Internal("missing native eval entry".into()))?;
-        Ok(EvalEntry::Code(entry))
     }
 }
 

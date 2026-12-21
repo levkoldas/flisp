@@ -3,12 +3,20 @@ use flisp_common::{Effect, EffectSet, OriginId, OriginTable};
 use flisp_ir::{
     BlockId, DomTree, EntryConvention, FloatWidth, InstOp, IntWidth, Intrinsic, LoopVectorIdiom,
     SsaConst, SsaFunction, SsaInst, SsaModule, Terminator, Type, ValueId, find_natural_loops,
-    native_element_stride, type_is_gc_heap_ref, visit_inst_operands, visit_term_operands,
+    fold_int_binary, visit_inst_operands, visit_term_operands, wrapped_int,
 };
 use std::collections::{HashMap, HashSet};
 
 #[path = "dce.rs"]
 mod dce;
+#[path = "integer.rs"]
+mod integer;
+#[path = "aggregates.rs"]
+mod aggregates;
+#[path = "promote.rs"]
+mod promote;
+#[path = "vector.rs"]
+mod vector;
 
 #[derive(Clone, Debug)]
 pub struct OptConfig {
@@ -85,8 +93,11 @@ pub fn optimize_ssa_with_origins(
 
     // Bottom-up SSA cross-function inlining
     if config.enable_inline {
-        let inlined = inline_ssa_with_origins(module, config.max_inline_insts, origins);
-        report.calls_inlined += inlined;
+        let mut origins = origins;
+        report.calls_inlined += inline_ssa_with_origins(module, config.max_inline_insts, origins.as_deref_mut());
+        if config.enable_gvn_sra && config.enable_escape {
+            report.calls_inlined += aggregates::inline_producers(module, config.max_inline_insts, origins);
+        }
     }
 
     if config.enable_dce {
@@ -104,6 +115,7 @@ pub fn optimize_ssa_with_origins(
                 report.bounds_checks_eliminated,
                 report.gvn_eliminated,
                 report.sra_loads_forwarded,
+                report.stack_allocs_promoted,
                 report.dead_insts_removed,
             );
             run_func_passes(func, config, &mut report);
@@ -115,6 +127,7 @@ pub fn optimize_ssa_with_origins(
                 report.bounds_checks_eliminated,
                 report.gvn_eliminated,
                 report.sra_loads_forwarded,
+                report.stack_allocs_promoted,
                 report.dead_insts_removed,
             );
             if before == after {
@@ -226,22 +239,111 @@ fn specialize_calls(module: &mut SsaModule) {
     }
 }
 
+fn forward_string_bytes(func: &mut SsaFunction, mut copies: HashMap<ValueId, ValueId>, report: &mut OptReport) {
+    for block in &func.blocks {
+        let mut escape = |v| { copies.remove(&v); };
+        for inst in &block.insts {
+            match &inst.op {
+                InstOp::SliceLen(_) | InstOp::CheckedLoad { elem_ty: Type::Int(IntWidth::U8), .. } => {}
+                op => visit_inst_operands(op, &mut escape),
+            }
+        }
+        visit_term_operands(&block.term, escape);
+        if copies.is_empty() { return; }
+    }
+    report.dead_insts_removed += copies.len();
+    for block in &mut func.blocks {
+        block.insts.retain_mut(|inst| {
+            let (op, args) = match inst.op {
+                InstOp::SliceLen(v) if let Some(&s) = copies.get(&v) => (Intrinsic::StrByteLen, vec![s]),
+                InstOp::CheckedLoad { slice, index, .. } if let Some(&s) = copies.get(&slice) => {
+                    (Intrinsic::StrByteAt, vec![s, index])
+                }
+                _ => return !copies.contains_key(&inst.result),
+            };
+            inst.op = InstOp::Intrinsic { op, args };
+            inst.effect = op.effect();
+            report.sra_loads_forwarded += 1;
+            true
+        });
+    }
+}
+
+fn forward_whole_views(func: &mut SsaFunction, report: &mut OptReport) {
+    let mut views = HashMap::new();
+    let mut copies = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let InstOp::Intrinsic {
+            op: Intrinsic::BufAsSlice | Intrinsic::BufAsReadSlice | Intrinsic::FrozenAsReadSlice, args,
+        } = &inst.op {
+            views.insert(inst.result, (args[0], false));
+        } else if let InstOp::Intrinsic { op: Intrinsic::StrToBytes, args } = &inst.op {
+            copies.insert(inst.result, args[0]);
+        }
+    }
+    if !views.is_empty() {
+        forward_slice_owners(func, views, report);
+    }
+    if !copies.is_empty() {
+        forward_string_bytes(func, copies, report);
+    }
+}
+
+fn forward_slice_owners(func: &mut SsaFunction, mut views: HashMap<ValueId, (ValueId, bool)>, report: &mut OptReport) {
+    let mark = |views: &mut HashMap<_, (_, bool)>, value: ValueId| {
+        if let Some((_, used)) = views.get_mut(&value) { *used = true; }
+    };
+    for block in &mut func.blocks {
+        for inst in &mut block.insts {
+            let view = match &mut inst.op {
+                InstOp::SliceLen(v) | InstOp::SliceDataPtr { slice: v, .. }
+                | InstOp::CheckedLoad { slice: v, .. } | InstOp::CheckedStore { slice: v, .. } => Some(v),
+                InstOp::Intrinsic { op: Intrinsic::StrFromBytes | Intrinsic::ReduceOrdered | Intrinsic::ReduceFast, args } => Some(&mut args[0]),
+                InstOp::Intrinsic { op: Intrinsic::FileWriteBytes | Intrinsic::PublishArtifact, args } => Some(&mut args[1]),
+                _ => None,
+            };
+            if let Some(v) = view {
+                while let Some(&(owner, _)) = views.get(v) { *v = owner; }
+            }
+            visit_inst_operands(&inst.op, |v| mark(&mut views, v));
+        }
+        visit_term_operands(&block.term, |v| mark(&mut views, v));
+    }
+    for block in &mut func.blocks {
+        block.insts.retain(|inst| {
+            let dead = matches!(views.get(&inst.result), Some((_, false)));
+            report.dead_insts_removed += usize::from(dead);
+            !dead
+        });
+    }
+}
+
 fn run_func_passes(func: &mut SsaFunction, config: &OptConfig, report: &mut OptReport) {
+    if config.enable_gvn_sra && config.enable_escape {
+        forward_whole_views(func, report);
+        promote::locals(func, report);
+        aggregates::scalarize(func, report);
+    }
     if config.enable_sccp {
         pass_sccp_and_simplify(func, report);
-    }
-    if config.enable_cfg_if_convert {
-        pass_if_convert_diamonds(func, report);
-        pass_simplify_cfg(func, report);
-    }
-    if config.enable_licm {
-        pass_licm(func, report);
     }
     if config.enable_gvn_sra {
         pass_scalarize_rest_buffers(func, report);
     }
+    let mut nullable = if config.enable_cfg_if_convert || config.enable_licm || config.enable_bce {
+        aggregates::nullable_values(func)
+    } else {
+        Vec::new()
+    };
+    if config.enable_cfg_if_convert {
+        pass_if_convert_diamonds(func, report, &mut nullable);
+        pass_simplify_cfg(func, report);
+    }
+    if config.enable_licm {
+        pass_licm(func, report, &nullable);
+    }
     if config.enable_bce {
-        pass_range_analysis_and_bce(func, report);
+        pass_range_analysis_and_bce(func, report, &nullable);
     }
     if config.enable_gvn_sra {
         pass_gvn_and_sra(func, report);
@@ -261,7 +363,31 @@ fn pass_sccp_and_simplify(func: &mut SsaFunction, report: &mut OptReport) {
     enum Lattice {
         Top,
         Const(SsaConst),
+        Int(integer::Facts),
         Overdefined,
+    }
+    impl Lattice {
+        fn unknown(ty: &Type) -> Self {
+            match ty {
+                Type::Int(w) => Self::Int(integer::Facts::full(*w)),
+                _ => Self::Overdefined,
+            }
+        }
+
+        fn facts(&self) -> Option<integer::Facts> {
+            match self {
+                Self::Int(f) => Some(*f),
+                Self::Const(c) => integer::Facts::constant(c),
+                _ => None,
+            }
+        }
+
+        fn integer(f: integer::Facts) -> Self {
+            match f.exact() {
+                Some(bits) => Self::Const(wrapped_int(bits, f.width)),
+                None => Self::Int(f),
+            }
+        }
     }
     fn meet(a: &Lattice, b: &Lattice) -> Lattice {
         match (a, b) {
@@ -269,7 +395,10 @@ fn pass_sccp_and_simplify(func: &mut SsaFunction, report: &mut OptReport) {
             (Lattice::Const(c1), Lattice::Const(c2)) if same_const(c1, c2) => {
                 Lattice::Const(c1.clone())
             }
-            _ => Lattice::Overdefined,
+            _ => match (a.facts(), b.facts()) {
+                (Some(x), Some(y)) if x.width == y.width => Lattice::Int(x.join(y)),
+                _ => Lattice::Overdefined,
+            },
         }
     }
     fn lattice_changed(old: &Lattice, new: &Lattice) -> bool {
@@ -277,40 +406,66 @@ fn pass_sccp_and_simplify(func: &mut SsaFunction, report: &mut OptReport) {
             (old, new),
             (Lattice::Top, Lattice::Top)
                 | (Lattice::Overdefined, Lattice::Overdefined)
-        ) && !matches!((old, new), (Lattice::Const(a), Lattice::Const(b)) if same_const(a, b))
+        ) && !matches!((old, new), (Lattice::Int(a), Lattice::Int(b)) if a == b)
+            && !matches!((old, new), (Lattice::Const(a), Lattice::Const(b)) if same_const(a, b))
     }
 
-    let val_types = func.val_type_map();
+    #[derive(Clone, Copy)]
+    enum Use {
+        Inst(BlockId, usize),
+        Control(BlockId),
+        Incoming(usize, ValueId),
+    }
+
     let num_vals = func.next_value as usize;
     let num_blocks = func.blocks.len();
     let mut lat = vec![Lattice::Top; num_vals];
-    for &(pv, _) in &func.params {
-        if (pv.0 as usize) < num_vals {
-            lat[pv.0 as usize] = Lattice::Overdefined;
-        }
+    let mut defs = vec![integer::Source::Other; num_vals];
+    for (pv, ty) in &func.params {
+        lat[pv.0 as usize] = Lattice::unknown(ty);
+        defs[pv.0 as usize] = integer::Source::parameter(ty);
     }
-
-    // Build def-use adjacency for SSA worklist propagation.
-    let mut val_uses: HashMap<ValueId, Vec<(BlockId, Option<usize>)>> = HashMap::new();
+    let mut heads = vec![None; num_vals];
+    let mut uses = Vec::new();
+    let mut add_use = |v: ValueId, usage| {
+        let prev = heads[v.0 as usize].replace(uses.len());
+        uses.push((usage, prev));
+    };
+    let mut starts = Vec::with_capacity(num_blocks + 1);
+    let mut edges: Vec<(BlockId, &[ValueId])> = vec![(BlockId(0), &[])];
     for bb in &func.blocks {
-        for (iidx, inst) in bb.insts.iter().enumerate() {
-            visit_inst_operands(&inst.op, |u| {
-                val_uses.entry(u).or_default().push((bb.id, Some(iidx)));
-            });
+        for (v, ty) in &bb.params {
+            defs[v.0 as usize] = integer::Source::parameter(ty);
         }
-        visit_term_operands(&bb.term, |u| {
-            val_uses.entry(u).or_default().push((bb.id, None));
+        for (i, inst) in bb.insts.iter().enumerate() {
+            defs[inst.result.0 as usize] = integer::Source::instruction(inst);
+            visit_inst_operands(&inst.op, |v| add_use(v, Use::Inst(bb.id, i)));
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } => add_use(cond, Use::Control(bb.id)),
+            Terminator::Switch { scrutinee, .. } => add_use(scrutinee, Use::Control(bb.id)),
+            _ => {}
+        }
+        starts.push(edges.len());
+        visit_edges(&bb.term, |target, args| {
+            for (&arg, &(param, _)) in args.iter().zip(&func.block(target).params) {
+                if arg != param {
+                    add_use(arg, Use::Incoming(edges.len(), param));
+                }
+            }
+            edges.push((target, args));
         });
     }
-
+    starts.push(edges.len());
     let mut exec_blocks = vec![false; num_blocks];
-    let mut exec_edges: HashSet<(BlockId, BlockId)> = HashSet::new();
-    let mut incoming_exec: Vec<Vec<BlockId>> = vec![Vec::new(); num_blocks];
-    let mut cfg_worklist: Vec<(Option<BlockId>, BlockId)> = vec![(None, BlockId(0))];
-    let mut ssa_worklist: Vec<ValueId> = Vec::new();
+    let mut exec_edges = vec![false; edges.len()];
+    let mut cfg_worklist = vec![0usize];
+    let mut ssa_worklist = Vec::new();
 
     let eval_inst = |inst: &SsaInst, lat: &[Lattice]| -> Lattice {
         match &inst.op {
+            InstOp::Const(SsaConst::String(_) | SsaConst::BigInt(_) | SsaConst::Datum(_)
+                | SsaConst::Syntax(_) | SsaConst::FuncRef(_)) => Lattice::Overdefined,
             InstOp::Const(c) => Lattice::Const(c.clone()),
             InstOp::Copy(src) => lat[src.0 as usize].clone(),
             InstOp::Select {
@@ -333,7 +488,7 @@ fn pass_sccp_and_simplify(func: &mut SsaFunction, report: &mut OptReport) {
                 if args.len() == 2 {
                     let (x, y) = (args[0], args[1]);
                     if x == y {
-                        let float = matches!(val_types.get(&x), Some(Type::Float(_)));
+                        let float = matches!(defs[x.0 as usize], integer::Source::Float);
                         match *op {
                             Intrinsic::IntSub | Intrinsic::BitXor => {
                                 return Lattice::Const(zero_const_for(&inst.ty));
@@ -362,38 +517,41 @@ fn pass_sccp_and_simplify(func: &mut SsaFunction, report: &mut OptReport) {
                             return Lattice::Const(zero_const_for(&inst.ty));
                         }
                     }
-                    match (la, lb) {
-                        (Lattice::Const(ca), Lattice::Const(cb)) => fold_const_bin(*op, ca, cb)
-                            .map(Lattice::Const)
-                            .unwrap_or(Lattice::Overdefined),
-                        (Lattice::Overdefined, _) | (_, Lattice::Overdefined) => {
-                            Lattice::Overdefined
-                        }
-                        _ => Lattice::Top,
+                    if let (Lattice::Const(a), Lattice::Const(b)) = (la, lb)
+                        && let Some(result) = fold_const_bin(*op, a, b)
+                    {
+                        return Lattice::Const(result);
                     }
+                    if matches!(la, Lattice::Top) || matches!(lb, Lattice::Top) {
+                        return Lattice::Top;
+                    }
+                    if let (Some(a), Some(b)) = (la.facts(), lb.facts()) {
+                        match inst.ty {
+                            Type::Bool => {
+                                if let Some(truth) = a.compare(*op, b) {
+                                    return Lattice::Const(SsaConst::Bool(truth));
+                                }
+                            }
+                            Type::Int(w) if w == a.width => {
+                                if let Some(f) = a.binary(*op, b) {
+                                    return Lattice::integer(f);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Lattice::unknown(&inst.ty)
                 } else if args.len() == 1 {
-                    match &lat[args[0].0 as usize] {
+                    let src = &lat[args[0].0 as usize];
+                    if let Type::Int(w) = inst.ty && let Some(a) = src.facts() {
+                        return a.unary(*op, w).map(Lattice::integer).unwrap_or_else(|| Lattice::unknown(&inst.ty));
+                    }
+                    match src {
                         Lattice::Top => Lattice::Top,
-                        Lattice::Overdefined => Lattice::Overdefined,
+                        Lattice::Int(_) | Lattice::Overdefined => Lattice::unknown(&inst.ty),
                         Lattice::Const(ca) => {
                             let folded = match (*op, ca.clone()) {
-                                (Intrinsic::IntNeg, SsaConst::Int(v, w)) => {
-                                    Some(wrapped_int(v.wrapping_neg() as u64, w))
-                                }
                                 (Intrinsic::BoolNot, SsaConst::Bool(b)) => Some(SsaConst::Bool(!b)),
-                                (Intrinsic::BitNot, SsaConst::Int(v, w)) => {
-                                    Some(wrapped_int(!v as u64, w))
-                                }
-                                (Intrinsic::BitNot, SsaConst::UInt(v, w)) => {
-                                    Some(wrapped_int(!v, w))
-                                }
-                                (Intrinsic::IntCast, c) => {
-                                    if let Type::Int(w) = inst.ty {
-                                        const_as_i64(&c).map(|bits| wrapped_int(bits as u64, w))
-                                    } else {
-                                        None
-                                    }
-                                }
                                 (Intrinsic::FNeg, SsaConst::Float(v, w)) => {
                                     Some(rounded_float(-v, w))
                                 }
@@ -421,183 +579,149 @@ fn pass_sccp_and_simplify(func: &mut SsaFunction, report: &mut OptReport) {
                                 }
                                 _ => None,
                             };
-                            folded.map(Lattice::Const).unwrap_or(Lattice::Overdefined)
+                            folded.map(Lattice::Const).unwrap_or_else(|| Lattice::unknown(&inst.ty))
                         }
                     }
                 } else {
-                    Lattice::Overdefined
+                    Lattice::unknown(&inst.ty)
                 }
             }
-            _ => Lattice::Overdefined,
+            _ => Lattice::unknown(&inst.ty),
         }
     };
 
-    let visit_block_params = |bid: BlockId,
-                              func: &SsaFunction,
-                              incoming_exec: &[Vec<BlockId>],
-                              lat: &mut [Lattice],
-                              ssa_worklist: &mut Vec<ValueId>| {
-        let bb = &func.blocks[bid.0 as usize];
-        if bb.params.is_empty() {
-            return;
-        }
-        for (pidx, &(pv, _)) in bb.params.iter().enumerate() {
-            let mut acc = Lattice::Top;
-            for &pred in &incoming_exec[bid.0 as usize] {
-                for av in get_all_edge_args(&func.blocks[pred.0 as usize].term, bid, pidx) {
-                    if av == pv {
-                        continue;
-                    }
-                    acc = meet(&acc, &lat[av.0 as usize]);
-                }
-            }
-            let merged = meet(&lat[pv.0 as usize], &acc);
-            if lattice_changed(&lat[pv.0 as usize], &merged) {
-                lat[pv.0 as usize] = merged;
-                ssa_worklist.push(pv);
-            }
-        }
-    };
-
-    let visit_term = |bid: BlockId,
-                      func: &SsaFunction,
-                      lat: &[Lattice],
-                      cfg_worklist: &mut Vec<(Option<BlockId>, BlockId)>| {
-        match &func.blocks[bid.0 as usize].term {
-            Terminator::Jump { target, .. } => {
-                cfg_worklist.push((Some(bid), *target));
-            }
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-                ..
-            } => match &lat[cond.0 as usize] {
-                Lattice::Top => {}
-                Lattice::Const(SsaConst::Bool(true)) => cfg_worklist.push((Some(bid), *then_bb)),
-                Lattice::Const(SsaConst::Bool(false)) => cfg_worklist.push((Some(bid), *else_bb)),
-                _ => {
-                    cfg_worklist.push((Some(bid), *then_bb));
-                    cfg_worklist.push((Some(bid), *else_bb));
-                }
+    let visit_term = |bid: BlockId, lat: &[Lattice], work: &mut Vec<usize>| {
+        let i = bid.0 as usize;
+        let first = starts[i];
+        let selected = match &func.block(bid).term {
+            Terminator::Branch { cond, .. } => match lat[cond.0 as usize] {
+                Lattice::Top => return,
+                Lattice::Const(SsaConst::Bool(truth)) => Some(usize::from(!truth)),
+                _ => None,
             },
-            Terminator::Switch {
-                scrutinee,
-                cases,
-                default,
-            } => match &lat[scrutinee.0 as usize] {
-                Lattice::Top => {}
-                Lattice::Const(c) if const_as_switch_key(c).is_some() => {
-                    let v = const_as_switch_key(c).unwrap();
-                    if let Some((_, tb, _)) = cases.iter().find(|(cv, _, _)| *cv == v) {
-                        cfg_worklist.push((Some(bid), *tb));
-                    } else {
-                        cfg_worklist.push((Some(bid), default.0));
-                    }
-                }
-                Lattice::Const(c) if matches!(c, SsaConst::Int(_, _) | SsaConst::UInt(_, _)) => {
-                    cfg_worklist.push((Some(bid), default.0));
-                }
-                _ => {
-                    for (_, tb, _) in cases {
-                        cfg_worklist.push((Some(bid), *tb));
-                    }
-                    cfg_worklist.push((Some(bid), default.0));
-                }
+            Terminator::Switch { scrutinee, cases, .. } => match &lat[scrutinee.0 as usize] {
+                Lattice::Top => return,
+                Lattice::Const(c) => match const_as_switch_key(c) {
+                    Some(key) => Some(cases.iter().position(|(k, _, _)| *k == key).unwrap_or(cases.len())),
+                    None if matches!(c, SsaConst::Int(_, _) | SsaConst::UInt(_, _)) => Some(cases.len()),
+                    None => None,
+                },
+                _ => None,
             },
-            _ => {}
+            _ => None,
+        };
+        if let Some(index) = selected {
+            work.push(first + index);
+        } else {
+            work.extend(first..starts[i + 1]);
         }
     };
-
+    let update = |v: ValueId, fact: Lattice, lat: &mut [Lattice], work: &mut Vec<ValueId>, revisit: bool| {
+        let old = &mut lat[v.0 as usize];
+        let merged = meet(old, &fact);
+        if lattice_changed(old, &merged) {
+            *old = match (&*old, merged) {
+                (Lattice::Int(_), Lattice::Int(f)) if revisit => Lattice::Int(integer::Facts::full(f.width)),
+                (_, merged) => merged,
+            };
+            work.push(v);
+        }
+    };
     while !cfg_worklist.is_empty() || !ssa_worklist.is_empty() {
-        while let Some((from_opt, bid)) = cfg_worklist.pop() {
-            if let Some(from) = from_opt {
-                if !exec_edges.insert((from, bid)) {
-                    continue;
-                }
-                incoming_exec[bid.0 as usize].push(from);
+        while let Some(edge) = cfg_worklist.pop() {
+            if std::mem::replace(&mut exec_edges[edge], true) {
+                continue;
             }
-            visit_block_params(bid, func, &incoming_exec, &mut lat, &mut ssa_worklist);
-            if !exec_blocks[bid.0 as usize] {
-                exec_blocks[bid.0 as usize] = true;
-                for inst in &func.blocks[bid.0 as usize].insts {
-                    let nv = eval_inst(inst, &lat);
-                    let merged = meet(&lat[inst.result.0 as usize], &nv);
-                    if lattice_changed(&lat[inst.result.0 as usize], &merged) {
-                        lat[inst.result.0 as usize] = merged;
-                        ssa_worklist.push(inst.result);
-                    }
+            let (bid, args) = edges[edge];
+            let block = func.block(bid);
+            for (&arg, &(param, _)) in args.iter().zip(&block.params) {
+                update(param, lat[arg.0 as usize].clone(), &mut lat, &mut ssa_worklist, false);
+            }
+            if !std::mem::replace(&mut exec_blocks[bid.0 as usize], true) {
+                for inst in &block.insts {
+                    update(inst.result, eval_inst(inst, &lat), &mut lat, &mut ssa_worklist, false);
                 }
-                visit_term(bid, func, &lat, &mut cfg_worklist);
+                visit_term(bid, &lat, &mut cfg_worklist);
             }
         }
         while let Some(v) = ssa_worklist.pop() {
-            if let Some(uses) = val_uses.get(&v) {
-                for &(ubid, inst_opt) in uses {
-                    if !exec_blocks[ubid.0 as usize] {
-                        continue;
+            let mut head = heads[v.0 as usize];
+            while let Some(i) = head {
+                let (usage, next) = uses[i];
+                head = next;
+                match usage {
+                    Use::Inst(bid, pos) if exec_blocks[bid.0 as usize] => {
+                        let inst = &func.block(bid).insts[pos];
+                        update(inst.result, eval_inst(inst, &lat), &mut lat, &mut ssa_worklist, false);
                     }
-                    if let Some(iidx) = inst_opt {
-                        let inst = &func.blocks[ubid.0 as usize].insts[iidx];
-                        let nv = eval_inst(inst, &lat);
-                        let merged = meet(&lat[inst.result.0 as usize], &nv);
-                        if lattice_changed(&lat[inst.result.0 as usize], &merged) {
-                            lat[inst.result.0 as usize] = merged;
-                            ssa_worklist.push(inst.result);
-                        }
-                    } else {
-                        visit_term(ubid, func, &lat, &mut cfg_worklist);
-                        for succ in func.blocks[ubid.0 as usize].term.successors() {
-                            if exec_edges.contains(&(ubid, succ)) {
-                                visit_block_params(
-                                    succ,
-                                    func,
-                                    &incoming_exec,
-                                    &mut lat,
-                                    &mut ssa_worklist,
-                                );
-                            }
-                        }
+                    Use::Control(bid) if exec_blocks[bid.0 as usize] => {
+                        visit_term(bid, &lat, &mut cfg_worklist);
                     }
+                    Use::Incoming(edge, param) if exec_edges[edge] => {
+                        update(param, lat[v.0 as usize].clone(), &mut lat, &mut ssa_worklist, true);
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
-    let ssa_const_effect = |c: &SsaConst| match c {
-        SsaConst::String(_) | SsaConst::BigInt(_) | SsaConst::Datum(_) | SsaConst::Syntax(_) => {
-            EffectSet::ALLOC
-        }
-        _ => EffectSet::PURE,
-    };
-
     // Materialize constant block parameters as fresh Const defs at the start of their defining block.
     let mut param_repl: HashMap<ValueId, ValueId> = HashMap::new();
     for bi in 0..func.blocks.len() {
-        if !exec_blocks[bi] || func.blocks[bi].params.is_empty() {
+        if !exec_blocks[bi] {
             continue;
         }
-        let mut prepended = Vec::new();
-        let params_snapshot = func.blocks[bi].params.clone();
-        for (pv, pty) in params_snapshot {
+        let mut insts = std::mem::take(&mut func.blocks[bi].insts);
+        let original_len = insts.len();
+        for pi in 0..func.blocks[bi].params.len() {
+            let pv = func.blocks[bi].params[pi].0;
             if let Lattice::Const(c) = &lat[pv.0 as usize] {
                 let fv = func.fresh_value();
-                prepended.push(SsaInst {
+                insts.push(SsaInst {
                     result: fv,
-                    ty: pty,
+                    ty: func.blocks[bi].params[pi].1.clone(),
                     op: InstOp::Const(c.clone()),
-                    effect: ssa_const_effect(c),
+                    effect: EffectSet::PURE,
                     origin: OriginId::DUMMY,
                 });
                 param_repl.insert(pv, fv);
                 report.constants_folded += 1;
             }
         }
-        if !prepended.is_empty() {
-            let old = std::mem::take(&mut func.blocks[bi].insts);
-            prepended.extend(old);
-            func.blocks[bi].insts = prepended;
+        for i in 0..original_len {
+            let inst = &mut insts[i];
+            let Some(reduction) = integer::reduce(inst, &defs, |v| lat[v.0 as usize].facts()) else { continue };
+            inst.effect = EffectSet::PURE;
+            report.constants_folded += 1;
+            match reduction {
+                integer::Reduction::Copy(v) => inst.op = InstOp::Copy(v),
+                integer::Reduction::Constant(c) => inst.op = InstOp::Const(c),
+                integer::Reduction::Input(i, v) => {
+                    let InstOp::Intrinsic { args, .. } = &mut inst.op else { unreachable!() };
+                    args[i] = v;
+                }
+                integer::Reduction::Binary(new_op, lhs, bits, width) => {
+                    let InstOp::Intrinsic { op, args } = &mut inst.op else { unreachable!() };
+                    let result = func.fresh_value();
+                    *op = new_op;
+                    args[0] = lhs;
+                    args[1] = result;
+                    let origin = inst.origin;
+                    insts.push(SsaInst {
+                        result,
+                        ty: Type::Int(width),
+                        op: InstOp::Const(wrapped_int(bits, width)),
+                        effect: EffectSet::PURE,
+                        origin,
+                    });
+                }
+            }
         }
+        if insts.len() != original_len {
+            insts.rotate_left(original_len);
+        }
+        func.blocks[bi].insts = insts;
     }
     if !param_repl.is_empty() {
         for bb in &mut func.blocks {
@@ -629,7 +753,6 @@ fn pass_sccp_and_simplify(func: &mut SsaFunction, report: &mut OptReport) {
                 if let Lattice::Const(c) = &lat[idx] {
                     if !matches!(inst.op, InstOp::Const(_)) && inst.effect.is_pure() {
                         inst.op = InstOp::Const(c.clone());
-                        inst.effect = ssa_const_effect(c);
                         report.constants_folded += 1;
                         continue;
                     }
@@ -797,26 +920,7 @@ fn prune_block_params(func: &mut SsaFunction, live: &[bool]) {
         }
     };
     for bb in &mut func.blocks {
-        match &mut bb.term {
-            Terminator::Jump { target, args } => filter_args(*target, args),
-            Terminator::Branch {
-                then_bb,
-                then_args,
-                else_bb,
-                else_args,
-                ..
-            } => {
-                filter_args(*then_bb, then_args);
-                filter_args(*else_bb, else_args);
-            }
-            Terminator::Switch { cases, default, .. } => {
-                for (_, tb, args) in cases {
-                    filter_args(*tb, args);
-                }
-                filter_args(default.0, &mut default.1);
-            }
-            _ => {}
-        }
+        visit_edges_mut(&mut bb.term, &filter_args);
     }
 }
 
@@ -838,7 +942,7 @@ fn is_safe_to_speculate(inst: &SsaInst) -> bool {
 ///   bbT: [<=4 pure insts]; Jump(bbM, [tv])  (or Return(tv))
 ///   bbE: [<=4 pure insts]; Jump(bbM, [ev])  (or Return(ev))
 /// Into branchless straight-line `Select { cond, then_val: tv, else_val: ev }` inside `bbH`!
-fn pass_if_convert_diamonds(func: &mut SsaFunction, report: &mut OptReport) {
+fn pass_if_convert_diamonds(func: &mut SsaFunction, report: &mut OptReport, nullable: &mut Vec<bool>) {
     let preds = func.predecessors();
 
     for bi in 0..func.blocks.len() {
@@ -871,55 +975,50 @@ fn pass_if_convert_diamonds(func: &mut SsaFunction, report: &mut OptReport) {
         {
             continue;
         }
-        if !func.blocks[ti].insts.iter().all(is_safe_to_speculate)
-            || !func.blocks[ei].insts.iter().all(is_safe_to_speculate)
-        {
+        let safe = |inst: &SsaInst| is_safe_to_speculate(inst) && !aggregates::reads_nullable(&inst.op, nullable);
+        if !func.blocks[ti].insts.iter().all(safe) || !func.blocks[ei].insts.iter().all(safe) {
             continue;
         }
 
-        // Case 1: Both arms jump to the same merge block `bbM` with 1 argument
-        let merge_case = match (&func.blocks[ti].term, &func.blocks[ei].term) {
-            (
-                Terminator::Jump {
-                    target: mt,
-                    args: ta,
-                },
-                Terminator::Jump {
-                    target: me,
-                    args: ea,
-                },
-            ) if mt == me && ta.len() == 1 && ea.len() == 1 => Some((*mt, ta[0], ea[0])),
-            _ => None,
-        };
-        if let Some((merge_bb, tv, ev)) = merge_case {
-            let sel_ty = func.blocks[merge_bb.0 as usize]
-                .params
-                .first()
-                .map(|(_, t)| t.clone())
-                .unwrap_or(Type::Int(IntWidth::I64));
-            let t_insts = std::mem::take(&mut func.blocks[ti].insts);
-            let e_insts = std::mem::take(&mut func.blocks[ei].insts);
-            func.blocks[ti].term = Terminator::Unreachable;
-            func.blocks[ei].term = Terminator::Unreachable;
-
-            let sel_val = func.fresh_value();
-            func.blocks[bi].insts.extend(t_insts);
-            func.blocks[bi].insts.extend(e_insts);
-            func.blocks[bi].insts.push(SsaInst {
-                result: sel_val,
-                ty: sel_ty,
-                op: InstOp::Select {
-                    cond,
-                    then_val: tv,
-                    else_val: ev,
-                },
-                effect: EffectSet::PURE,
-                origin: OriginId::DUMMY,
-            });
-            func.blocks[bi].term = Terminator::Jump {
-                target: merge_bb,
-                args: vec![sel_val],
+        if let (
+            Terminator::Jump { target, args: left },
+            Terminator::Jump { target: other, args: right },
+        ) = (&func.blocks[ti].term, &func.blocks[ei].term)
+            && target == other && left.len() == right.len()
+        {
+            let target = *target;
+            let different = left.iter().zip(right).filter(|(a, b)| a != b).take(4).count();
+            if different == 0 {
+                func.blocks[bi].term = std::mem::replace(&mut func.blocks[ti].term, Terminator::Unreachable);
+                func.blocks[ei].term = Terminator::Unreachable;
+                report.blocks_simplified += 1;
+                continue;
+            }
+            if different > 3 { continue; }
+            let take_args = |term: &mut Terminator| {
+                let Terminator::Jump { args, .. } = std::mem::replace(term, Terminator::Unreachable) else { unreachable!() };
+                args
             };
+            let mut args = take_args(&mut func.blocks[ti].term);
+            let other = take_args(&mut func.blocks[ei].term);
+            for arm in [ti, ei] {
+                let insts = std::mem::take(&mut func.blocks[arm].insts);
+                func.blocks[bi].insts.extend(insts);
+            }
+            for (i, (arg, ev)) in args.iter_mut().zip(other).enumerate() {
+                let tv = *arg;
+                if tv == ev { continue; }
+                *arg = func.fresh_value();
+                if !nullable.is_empty() {
+                    nullable.push(nullable[tv.0 as usize] || nullable[ev.0 as usize]);
+                }
+                let ty = func.block(target).params[i].1.clone();
+                func.blocks[bi].insts.push(SsaInst {
+                    result: *arg, ty, op: InstOp::Select { cond, then_val: tv, else_val: ev },
+                    effect: EffectSet::PURE, origin: OriginId::DUMMY,
+                });
+            }
+            func.blocks[bi].term = Terminator::Jump { target, args };
             report.diamonds_if_converted += 1;
             continue;
         }
@@ -937,6 +1036,9 @@ fn pass_if_convert_diamonds(func: &mut SsaFunction, report: &mut OptReport) {
             func.blocks[ei].term = Terminator::Unreachable;
 
             let sel_val = func.fresh_value();
+            if !nullable.is_empty() {
+                nullable.push(nullable[tv.0 as usize] || nullable[ev.0 as usize]);
+            }
             func.blocks[bi].insts.extend(t_insts);
             func.blocks[bi].insts.extend(e_insts);
             func.blocks[bi].insts.push(SsaInst {
@@ -1032,7 +1134,7 @@ fn pass_simplify_cfg(func: &mut SsaFunction, report: &mut OptReport) {
 }
 
 /// Pass 3: RPO Fixpoint Loop-Invariant Code Motion (LICM), including read-only `LoadField` hoisting.
-fn pass_licm(func: &mut SsaFunction, report: &mut OptReport) {
+fn pass_licm(func: &mut SsaFunction, report: &mut OptReport, nullable: &[bool]) {
     let dom = DomTree::compute(func);
     let loops = find_natural_loops(func, &dom);
     let preds = func.predecessors();
@@ -1124,7 +1226,7 @@ fn pass_licm(func: &mut SsaFunction, report: &mut OptReport) {
                         || (loop_is_read_only
                             && always_executes
                             && matches!(inst.op, InstOp::LoadField { .. }));
-                    let mut can_hoist = is_hoistable_op;
+                    let mut can_hoist = is_hoistable_op && !aggregates::reads_nullable(&inst.op, nullable);
                     if can_hoist {
                         visit_inst_operands(&inst.op, |v| can_hoist &= !loop_defs.contains(&v));
                     }
@@ -1147,470 +1249,9 @@ fn pass_licm(func: &mut SsaFunction, report: &mut OptReport) {
     }
 }
 
-/// Eliminate bounds checks on:
-/// - Loop induction indices proven below a slice's, subslice's, or fixed-size array's length
-/// - Constant in-bounds indices on fixed-size `(Array T N)`
-/// - Non-loop accesses dominated by an explicit `< idx len` guard
-fn pass_range_analysis_and_bce(func: &mut SsaFunction, report: &mut OptReport) {
-    if !func.blocks.iter().flat_map(|b| &b.insts)
-        .any(|inst| matches!(inst.op, InstOp::CheckedLoad { .. } | InstOp::CheckedStore { .. }))
-    {
-        return;
-    }
-    let dom = DomTree::compute(func);
-    let loops = find_natural_loops(func, &dom);
-    let preds = func.predecessors();
-    let val_types = func.val_type_map();
-
-    let mut len_to_slices: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
-    let mut array_lens: HashMap<ValueId, u64> = HashMap::new();
-    let mut val_defs = HashMap::new();
-
-    for (&v, ty) in &val_types {
-        if let Type::Array { len, .. } = ty {
-            array_lens.insert(v, *len);
-        }
-    }
-
-    let mut subslice_candidates: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
-    for bb in &func.blocks {
-        for (index, inst) in bb.insts.iter().enumerate() {
-            val_defs.insert(inst.result, (bb.id, index));
-            match &inst.op {
-                InstOp::SliceLen(s) => {
-                    len_to_slices.entry(inst.result).or_default().push(*s);
-                }
-                InstOp::Intrinsic { op: Intrinsic::SliceSub, args } if args.len() == 3 => {
-                    // `(subslice parent start end)` has length `end - start`, which equals `end` only when `start == 0`.
-                    subslice_candidates.push((inst.result, args[1], args[2]));
-                }
-                InstOp::Const(SsaConst::Int(v, _)) => {
-                    const_ints.insert(inst.result, *v);
-                }
-                InstOp::Const(SsaConst::UInt(v, _)) => {
-                    if let Ok(signed) = i64::try_from(*v) {
-                        const_ints.insert(inst.result, signed);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    for (sub_val, start_val, end_val) in subslice_candidates {
-        if const_ints.get(&start_val) == Some(&0) {
-            len_to_slices.entry(end_val).or_default().push(sub_val);
-        }
-    }
-
-    let is_unsigned_index = |v: ValueId| -> bool {
-        matches!(val_types.get(&v), Some(Type::Int(w)) if !w.is_signed())
-    };
-    let safe_unchecked_store = |elem_ty: &Type| -> bool {
-        !type_is_gc_heap_ref(elem_ty)
-            && !matches!(
-                elem_ty,
-                Type::Slice(_) | Type::ReadSlice(_) | Type::FrozenBuffer(_) | Type::BigInt
-            )
-    };
-
-    // Part 1: Loop-level BCE (with hoisted `SliceDataPtr` in loop preheader).
-    for lp in loops {
-        let preheaders: Vec<BlockId> = preds[lp.header.0 as usize]
-            .iter()
-            .copied()
-            .filter(|p| !lp.body.contains(p))
-            .collect();
-        if preheaders.len() != 1 {
-            continue;
-        }
-        let preheader = preheaders[0];
-        // Never hoist speculative loads/pointers into a multi-successor branching predecessor.
-        if !matches!(func.block(preheader).term, Terminator::Jump { target, .. } if target == lp.header) {
-            continue;
-        }
-
-        let Terminator::Branch { cond, then_bb, else_bb, .. } = func.block(lp.header).term else {
-            continue;
-        };
-        let Some(&(cblock, cindex)) = val_defs.get(&cond) else {
-            continue;
-        };
-        let cond_inst = &func.block(cblock).insts[cindex];
-        let InstOp::Intrinsic { op: cond_op, ref args } = cond_inst.op else {
-            continue;
-        };
-        if args.len() != 2 {
-            continue;
-        }
-
-        let mut proven_accesses: Vec<(ValueId, ValueId)> = Vec::new(); // (slice, safe_index)
-        let body_bb = then_bb;
-        if then_bb == else_bb || preds[body_bb.0 as usize].len() != 1 {
-            continue;
-        }
-
-        // Form (A) & (B): Ascending `Lt(iv, bound)`
-        if cond_op == Intrinsic::Lt {
-            let (iv, bound) = (args[0], args[1]);
-            if let Some(iv_param_idx) = func
-                .block(lp.header)
-                .params
-                .iter()
-                .position(|(v, _)| *v == iv)
-            {
-                let init_ok = match &func.block(preheader).term {
-                    Terminator::Jump { target, args } if *target == lp.header => args
-                        .get(iv_param_idx)
-                        .and_then(|v| const_ints.get(v))
-                        .map(|&c| c >= 0)
-                        .unwrap_or(false),
-                    _ => false,
-                };
-                let latch_ok = init_ok
-                    && lp.latches.iter().all(|&latch| {
-                        let next_val = match &func.block(latch).term {
-                            Terminator::Jump { target, args } if *target == lp.header => {
-                                args.get(iv_param_idx).copied()
-                            }
-                            _ => None,
-                        };
-                        let Some(nv) = next_val else { return false };
-                        if let Some(&(block, index)) = val_defs.get(&nv) {
-                            if let InstOp::Intrinsic {
-                                op: Intrinsic::IntAdd,
-                                ref args,
-                            } = func.block(block).insts[index].op
-                            {
-                                if args.len() == 2 {
-                                    let (a, b) = (args[0], args[1]);
-                                    return (a == iv && const_ints.get(&b) == Some(&1))
-                                        || (b == iv && const_ints.get(&a) == Some(&1));
-                                }
-                            }
-                        }
-                        false
-                    });
-                if latch_ok {
-                    if let Some(slices) = len_to_slices.get(&bound) {
-                        for &s in slices {
-                            proven_accesses.push((s, iv));
-                        }
-                    }
-                    // Fixed-size `(Array T N)` bound proof: if `bound` is constant `c <= N`
-                    if let Some(&c) = const_ints.get(&bound) {
-                        if c >= 0 {
-                            for (&arr, &arr_len) in &array_lens {
-                                if (c as u64) <= arr_len {
-                                    proven_accesses.push((arr, iv));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(&(bblk, bidx)) = val_defs.get(&bound) {
-                        // Signed offset bound: `bound = SliceLen(s) - k` (I64, k >= 0)
-                        let binst = &func.block(bblk).insts[bidx];
-                        if binst.ty == Type::Int(IntWidth::I64) {
-                            if let InstOp::Intrinsic {
-                                op: Intrinsic::IntSub,
-                                ref args,
-                            } = binst.op
-                            {
-                                if args.len() == 2 {
-                                    if let (Some(slices), Some(&k)) =
-                                        (len_to_slices.get(&args[0]), const_ints.get(&args[1]))
-                                    {
-                                        if k >= 0 {
-                                            for &s in slices {
-                                                proven_accesses.push((s, iv));
-                                            }
-                                            for &b in &lp.body {
-                                                for inst in &func.block(b).insts {
-                                                    if let InstOp::Intrinsic {
-                                                        op: Intrinsic::IntAdd,
-                                                        ref args,
-                                                    } = inst.op
-                                                    {
-                                                        if args.len() == 2 {
-                                                            let off = if args[0] == iv {
-                                                                const_ints.get(&args[1]).copied()
-                                                            } else if args[1] == iv {
-                                                                const_ints.get(&args[0]).copied()
-                                                            } else {
-                                                                None
-                                                            };
-                                                            if let Some(o) = off {
-                                                                if (0..=k).contains(&o) {
-                                                                    for &s in slices {
-                                                                        proven_accesses.push((s, inst.result));
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Form (C): Countdown `Gt(iv, 0)` | `Ne(iv, 0)` | `Lt(0, iv)`, init = `SliceLen(s)` or `Array len`, step `j = iv - 1`
-        let countdown_iv = match cond_op {
-            Intrinsic::Gt | Intrinsic::Ne if const_ints.get(&args[1]) == Some(&0) => Some(args[0]),
-            Intrinsic::Lt | Intrinsic::Ne if const_ints.get(&args[0]) == Some(&0) => Some(args[1]),
-            _ => None,
-        };
-        if let Some(iv) = countdown_iv {
-            if let Some(iv_param_idx) = func
-                .block(lp.header)
-                .params
-                .iter()
-                .position(|(v, _)| *v == iv)
-            {
-                let init_val = match &func.block(preheader).term {
-                    Terminator::Jump { target, args } if *target == lp.header => {
-                        args.get(iv_param_idx).copied()
-                    }
-                    _ => None,
-                };
-                if let Some(init_v) = init_val {
-                    let mut init_slices: Vec<ValueId> =
-                        len_to_slices.get(&init_v).cloned().unwrap_or_default();
-                    if let Some(&c) = const_ints.get(&init_v) {
-                        if c >= 0 {
-                            for (&arr, &arr_len) in &array_lens {
-                                if (c as u64) <= arr_len {
-                                    init_slices.push(arr);
-                                }
-                            }
-                        }
-                    }
-                    if !init_slices.is_empty() {
-                        let mut dec_vals = Vec::new();
-                        let all_dec_1 = lp.latches.iter().all(|&latch| {
-                            let next_val = match &func.block(latch).term {
-                                Terminator::Jump { target, args } if *target == lp.header => {
-                                    args.get(iv_param_idx).copied()
-                                }
-                                _ => None,
-                            };
-                            let Some(nv) = next_val else { return false };
-                            if let Some(&(block, index)) = val_defs.get(&nv) {
-                                if let InstOp::Intrinsic {
-                                    op: Intrinsic::IntSub,
-                                    ref args,
-                                } = func.block(block).insts[index].op
-                                {
-                                    if args.len() == 2
-                                        && args[0] == iv
-                                        && const_ints.get(&args[1]) == Some(&1)
-                                    {
-                                        dec_vals.push(nv);
-                                        return true;
-                                    }
-                                }
-                            }
-                            false
-                        });
-                        if all_dec_1 {
-                            for s in init_slices {
-                                for &dv in &dec_vals {
-                                    proven_accesses.push((s, dv));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if proven_accesses.is_empty() {
-            continue;
-        }
-
-        let mut hoisted_ptrs: HashMap<(ValueId, u32), ValueId> = HashMap::new();
-        let mut body_blocks: Vec<BlockId> = lp.body.iter().copied().collect();
-        body_blocks.sort_by_key(|b| b.0);
-
-        let loop_is_safepoint_free = body_blocks.iter().all(|&b| {
-            func.block(b)
-                .insts
-                .iter()
-                .all(|i| i.effect.is_safepoint_free())
-        });
-        if !loop_is_safepoint_free {
-            continue;
-        }
-
-        for b in body_blocks {
-            if !dom.dominates(body_bb, b) {
-                continue;
-            }
-            let n_insts = func.block(b).insts.len();
-            for idx in 0..n_insts {
-                let (slice, safe_index, elem_ty, stored) = match &func.block(b).insts[idx].op {
-                    InstOp::CheckedLoad { slice, index, elem_ty }
-                        if proven_accesses.contains(&(*slice, *index)) =>
-                    {
-                        (*slice, *index, elem_ty.clone(), None)
-                    }
-                    InstOp::CheckedStore { slice, index, value, elem_ty }
-                        if proven_accesses.contains(&(*slice, *index)) && safe_unchecked_store(elem_ty) =>
-                    {
-                        (*slice, *index, elem_ty.clone(), Some(*value))
-                    }
-                    _ => continue,
-                };
-                let slice_is_loop_invariant = val_defs
-                    .get(&slice)
-                    .is_none_or(|&(def_bb, _)| !lp.body.contains(&def_bb))
-                    && !lp.body.iter().any(|&lb| {
-                        func.block(lb).params.iter().any(|(pv, _)| *pv == slice)
-                    });
-                if !slice_is_loop_invariant {
-                    continue;
-                }
-                let elem_stride = native_element_stride(&elem_ty);
-                let base_ptr = *hoisted_ptrs.entry((slice, elem_stride)).or_insert_with(|| {
-                    let result = func.fresh_value();
-                    func.block_mut(preheader).insts.push(SsaInst {
-                        result,
-                        ty: Type::Int(IntWidth::USize),
-                        op: InstOp::SliceDataPtr { slice, elem_stride },
-                        effect: EffectSet::PURE,
-                        origin: OriginId::DUMMY,
-                    });
-                    result
-                });
-                let inst = &mut func.block_mut(b).insts[idx];
-                if let Some(value) = stored {
-                    inst.op = InstOp::UncheckedStore { base_ptr, index: safe_index, value, elem_stride, elem_ty };
-                    inst.effect = EffectSet::WRITE;
-                } else {
-                    inst.op = InstOp::UncheckedLoad { base_ptr, index: safe_index, elem_stride, elem_ty };
-                    inst.effect = EffectSet::READ;
-                }
-                report.bounds_checks_eliminated += 1;
-            }
-        }
-    }
-
-    // Part 2: Non-loop dominating bounds checks & constant fixed-size array indices.
-    // Collect `(guard_bb, slice, idx)` facts proven on entry to single-predecessor `then_bb`s.
-    let mut dom_guards: Vec<(BlockId, ValueId, ValueId)> = Vec::new();
-    for bb in &func.blocks {
-        let Terminator::Branch { cond, then_bb, else_bb, .. } = bb.term else {
-            continue;
-        };
-        if then_bb == else_bb || preds[then_bb.0 as usize].len() != 1 {
-            continue;
-        }
-        let Some(&(cblk, cidx)) = val_defs.get(&cond) else {
-            continue;
-        };
-        let InstOp::Intrinsic { op: Intrinsic::Lt, ref args } = func.block(cblk).insts[cidx].op else {
-            continue;
-        };
-        if args.len() != 2 {
-            continue;
-        }
-        let (idx, bound) = (args[0], args[1]);
-        let non_neg = is_unsigned_index(idx)
-            || const_ints.get(&idx).is_some_and(|&c| c >= 0);
-        if !non_neg {
-            continue;
-        }
-        if let Some(slices) = len_to_slices.get(&bound) {
-            for &s in slices {
-                dom_guards.push((then_bb, s, idx));
-            }
-        }
-        if let Some(&c) = const_ints.get(&bound) {
-            if c >= 0 {
-                for (&arr, &arr_len) in &array_lens {
-                    if (c as u64) <= arr_len {
-                        dom_guards.push((then_bb, arr, idx));
-                    }
-                }
-            }
-        }
-    }
-
-    for bi in 0..func.blocks.len() {
-        let bid = BlockId(bi as u32);
-        let has_checked = func.blocks[bi]
-            .insts
-            .iter()
-            .any(|i| matches!(i.op, InstOp::CheckedLoad { .. } | InstOp::CheckedStore { .. }));
-        if !has_checked {
-            continue;
-        }
-        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
-        let mut new_insts = Vec::with_capacity(old_insts.len());
-        for mut inst in old_insts {
-            let rewrite_info = match &inst.op {
-                InstOp::CheckedLoad { slice, index, elem_ty } => {
-                    let const_arr_ok = array_lens.get(slice).is_some_and(|&len| {
-                        const_ints
-                            .get(index)
-                            .is_some_and(|&k| k >= 0 && (k as u64) < len)
-                    });
-                    let dom_ok = dom_guards
-                        .iter()
-                        .any(|&(gbb, gs, gi)| gs == *slice && gi == *index && dom.dominates(gbb, bid));
-                    if const_arr_ok || dom_ok {
-                        Some((*slice, *index, elem_ty.clone(), None))
-                    } else {
-                        None
-                    }
-                }
-                InstOp::CheckedStore { slice, index, value, elem_ty } if safe_unchecked_store(elem_ty) => {
-                    let const_arr_ok = array_lens.get(slice).is_some_and(|&len| {
-                        const_ints
-                            .get(index)
-                            .is_some_and(|&k| k >= 0 && (k as u64) < len)
-                    });
-                    let dom_ok = dom_guards
-                        .iter()
-                        .any(|&(gbb, gs, gi)| gs == *slice && gi == *index && dom.dominates(gbb, bid));
-                    if const_arr_ok || dom_ok {
-                        Some((*slice, *index, elem_ty.clone(), Some(*value)))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some((slice, safe_index, elem_ty, stored)) = rewrite_info {
-                let elem_stride = native_element_stride(&elem_ty);
-                let base_ptr = func.fresh_value();
-                new_insts.push(SsaInst {
-                    result: base_ptr,
-                    ty: Type::Int(IntWidth::USize),
-                    op: InstOp::SliceDataPtr { slice, elem_stride },
-                    effect: EffectSet::PURE,
-                    origin: inst.origin,
-                });
-                if let Some(value) = stored {
-                    inst.op = InstOp::UncheckedStore { base_ptr, index: safe_index, value, elem_stride, elem_ty };
-                    inst.effect = EffectSet::WRITE;
-                } else {
-                    inst.op = InstOp::UncheckedLoad { base_ptr, index: safe_index, elem_stride, elem_ty };
-                    inst.effect = EffectSet::READ;
-                }
-                report.bounds_checks_eliminated += 1;
-            }
-            new_insts.push(inst);
-        }
-        func.blocks[bi].insts = new_insts;
-    }
-}
+#[path = "loop_bounds.rs"]
+mod loop_bounds;
+use loop_bounds::pass_range_analysis_and_bce;
 
 /// Promote private rest packs to SSA values after inlining. All writes must
 /// occur in the allocation block; each fixed-index read sees the last such
@@ -1685,9 +1326,16 @@ fn pass_scalarize_rest_buffers(func: &mut SsaFunction, report: &mut OptReport) {
             }
         }
     }
-    if packs.is_empty() {
-        return;
+    let mut pointers = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let InstOp::SliceDataPtr { slice, .. } = inst.op && packs.contains_key(&slice) {
+            pointers.insert(inst.result, slice);
+        }
     }
+    let owner = |v: ValueId| pointers.get(&v).copied().unwrap_or(v);
+    let escape = |packs: &mut HashMap<ValueId, Pack>, v| {
+        if let Some(pack) = packs.get_mut(&owner(v)) { pack.blocked = true; }
+    };
     for bb in &func.blocks {
         let mut reentry = None;
         for (i, inst) in bb.insts.iter().enumerate() {
@@ -1700,8 +1348,11 @@ fn pass_scalarize_rest_buffers(func: &mut SsaFunction, report: &mut OptReport) {
                         pack.reads.push((inst.result, Read::Length));
                     }
                 }
-                InstOp::CheckedLoad { slice, index, .. } => {
-                    if let Some(pack) = packs.get_mut(slice) {
+                InstOp::SliceDataPtr { .. } => {}
+                InstOp::CheckedLoad { slice, index, .. }
+                | InstOp::UncheckedLoad { base_ptr: slice, index, .. } => {
+                    escape(&mut packs, *index);
+                    if let Some(pack) = packs.get_mut(&owner(*slice)) {
                         if let Some(&index) = indices.get(index).filter(|&&n| n < pack.len) {
                             let read = if bb.id == pack.block {
                                 pack.slots.get(&index).map(|&(_, value)| Read::Local(value))
@@ -1718,8 +1369,11 @@ fn pass_scalarize_rest_buffers(func: &mut SsaFunction, report: &mut OptReport) {
                         }
                     }
                 }
-                InstOp::CheckedStore { slice, index, value, elem_ty } => {
-                    if let Some(pack) = packs.get_mut(slice) {
+                InstOp::CheckedStore { slice, index, value, elem_ty }
+                | InstOp::UncheckedStore { base_ptr: slice, index, value, elem_ty, .. } => {
+                    escape(&mut packs, *index);
+                    escape(&mut packs, *value);
+                    if let Some(pack) = packs.get_mut(&owner(*slice)) {
                         // Do not scalarize `BufClear` stores (which store a `Type::Unit` sentinel
                         // into a non-Unit buffer slot to clear/null the slot).
                         let type_matches = val_types.get(value) == Some(elem_ty);
@@ -1744,22 +1398,11 @@ fn pass_scalarize_rest_buffers(func: &mut SsaFunction, report: &mut OptReport) {
                             pack.blocked = true;
                         }
                     }
-                    if let Some(pack) = packs.get_mut(value) {
-                        pack.blocked = true;
-                    }
                 }
-                op => visit_inst_operands(op, |value| {
-                    if let Some(pack) = packs.get_mut(&value) {
-                        pack.blocked = true;
-                    }
-                }),
+                op => visit_inst_operands(op, |v| escape(&mut packs, v)),
             }
         }
-        visit_term_operands(&bb.term, |value| {
-            if let Some(pack) = packs.get_mut(&value) {
-                pack.blocked = true;
-            }
-        });
+        visit_term_operands(&bb.term, |v| escape(&mut packs, v));
     }
     let mut removed = HashSet::new();
     let mut forwarded = HashMap::new();
@@ -1792,6 +1435,9 @@ fn pass_scalarize_rest_buffers(func: &mut SsaFunction, report: &mut OptReport) {
     if removed.is_empty() {
         return;
     }
+    for (ptr, allocation) in pointers {
+        if removed.contains(&allocation) { removed.insert(ptr); }
+    }
     report.dead_insts_removed += removed.len();
     for bb in &mut func.blocks {
         bb.insts.retain_mut(|inst| {
@@ -1816,11 +1462,14 @@ fn pass_gvn_and_sra(func: &mut SsaFunction, report: &mut OptReport) {
 
     #[derive(Clone, Eq, PartialEq, Hash)]
     enum GvnKey {
+        Int(u64, IntWidth),
         SliceLen(ValueId),
         SliceDataPtr(ValueId, u32),
         Bin(Intrinsic, ValueId, ValueId, Type),
         Un(Intrinsic, ValueId, Type),
         Select(ValueId, ValueId, ValueId),
+        Tag(ValueId),
+        VariantField(ValueId, u32, Type),
         FieldVal(ValueId, u32),
     }
 
@@ -1996,12 +1645,25 @@ fn pass_gvn_and_sra(func: &mut SsaFunction, report: &mut OptReport) {
                     }
 
                     let key = match &inst.op {
+                        InstOp::Const(SsaConst::Int(n, w)) => Some(GvnKey::Int(*n as u64, *w)),
+                        InstOp::Const(SsaConst::UInt(n, w)) => Some(GvnKey::Int(*n, *w)),
+                        InstOp::LoadTag(obj) if inst.effect.is_pure() => Some(GvnKey::Tag(*obj)),
+                        InstOp::LoadVariantField { obj, index, ty } if inst.effect.is_pure() && ty == &inst.ty => {
+                            Some(GvnKey::VariantField(*obj, *index, ty.clone()))
+                        }
                         InstOp::SliceLen(s) => Some(GvnKey::SliceLen(*s)),
                         InstOp::SliceDataPtr { slice, elem_stride } => {
                             Some(GvnKey::SliceDataPtr(*slice, *elem_stride))
                         }
                         InstOp::Intrinsic { op, args } if inst.effect.is_pure() && args.len() == 2 => {
-                            Some(GvnKey::Bin(*op, args[0], args[1], inst.ty.clone()))
+                            let (mut a, mut b) = (args[0], args[1]);
+                            if a.0 > b.0 && matches!(op, Intrinsic::IntAdd | Intrinsic::IntMul
+                                | Intrinsic::BitAnd | Intrinsic::BitOr | Intrinsic::BitXor
+                                | Intrinsic::Eq | Intrinsic::Ne)
+                            {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            Some(GvnKey::Bin(*op, a, b, inst.ty.clone()))
                         }
                         InstOp::Intrinsic { op, args } if inst.effect.is_pure() && args.len() == 1 => {
                             Some(GvnKey::Un(*op, args[0], inst.ty.clone()))
@@ -2037,201 +1699,38 @@ fn pass_gvn_and_sra(func: &mut SsaFunction, report: &mut OptReport) {
 
 /// Pass 6: Escape Analysis, Stack-Allocation Eligibility, and Write-Barrier Elision.
 fn pass_escape_and_write_barriers(func: &mut SsaFunction, report: &mut OptReport) {
-    let mut escaped: HashSet<ValueId> = HashSet::new();
-
+    if !func.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op, InstOp::AllocRecord { .. })) {
+        return;
+    }
+    let mut dead_records = vec![false; func.next_value as usize];
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if matches!(inst.op, InstOp::AllocRecord { .. }) && inst.effect == EffectSet::ALLOC {
+            dead_records[inst.result.0 as usize] = true;
+        }
+    }
+    let mut used = |v: ValueId| dead_records[v.0 as usize] = false;
     for bb in &func.blocks {
         for inst in &bb.insts {
             match &inst.op {
-                InstOp::CallDirect { args, .. }
-                | InstOp::CallIndirect { args, .. }
-                | InstOp::MakeClosure { captures: args, .. }
-                | InstOp::MakeVau { captures: args, .. } => {
-                    for &a in args {
-                        escaped.insert(a);
-                    }
-                }
-                InstOp::CaptureEnv { entries } => {
-                    for (_, _, _, v) in entries {
-                        escaped.insert(*v);
-                    }
-                }
-                InstOp::StoreField { value, .. }
-                | InstOp::PatchClosureCapture { value, .. }
-                | InstOp::CheckedStore { value, .. }
-                | InstOp::UncheckedStore { value, .. }
-                | InstOp::StoreGlobal(_, value)
-                | InstOp::Box { value, .. } => {
-                    escaped.insert(*value);
-                }
-                InstOp::Intrinsic { op, args } => {
-                    // Intrinsics that can store, compare identity of, or export references escape their operands.
-                    if matches!(
-                        op,
-                        Intrinsic::CellNew
-                            | Intrinsic::CellSet
-                            | Intrinsic::BufNew
-                            | Intrinsic::BufSet
-                            | Intrinsic::SliceSet
-                            | Intrinsic::SliceFill
-                            | Intrinsic::ArraySet
-                            | Intrinsic::MakeArray
-                            | Intrinsic::Identical
-                            | Intrinsic::StructuralEq
-                            | Intrinsic::IdentityHash
-                            | Intrinsic::ChanSend
-                            | Intrinsic::SpawnTask
-                            | Intrinsic::SpawnIsolate
-                            | Intrinsic::ScopeSpawn
-                            | Intrinsic::EnvDefine
-                            | Intrinsic::Print
-                            | Intrinsic::Println
-                            | Intrinsic::Eprint
-                            | Intrinsic::Eprintln
-                            | Intrinsic::NativeIsolateExport
-                            | Intrinsic::NativeJitCall
-                            | Intrinsic::Eval
-                            | Intrinsic::EvalCapture
-                    ) {
-                        for &a in args {
-                            escaped.insert(a);
-                        }
-                    }
-                }
-                _ => {}
+                InstOp::StoreField { value, .. } => used(*value),
+                _ => visit_inst_operands(&inst.op, &mut used),
             }
         }
-        match &bb.term {
-            Terminator::Return(v) | Terminator::Raise(v) => {
-                escaped.insert(*v);
-            }
-            Terminator::TailCallDirect { args, .. } | Terminator::TailCallIndirect { args, .. } => {
-                for &a in args {
-                    escaped.insert(a);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Fixed-point propagation of escape through Copy, Select, block parameters,
-    // and container allocations (if a container escapes, its fields escape).
-    loop {
-        let before = escaped.len();
-        for bb in &func.blocks {
-            for inst in &bb.insts {
-                if !escaped.contains(&inst.result) {
-                    continue;
-                }
-                match &inst.op {
-                    InstOp::Copy(src) => {
-                        escaped.insert(*src);
-                    }
-                    InstOp::Select { then_val, else_val, .. } => {
-                        escaped.insert(*then_val);
-                        escaped.insert(*else_val);
-                    }
-                    InstOp::AllocRecord { fields, .. } | InstOp::AllocSum { fields, .. } => {
-                        for &f in fields {
-                            escaped.insert(f);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            match &bb.term {
-                Terminator::Jump { target, args } => {
-                    let params = &func.blocks[target.0 as usize].params;
-                    for ((p, _), &a) in params.iter().zip(args.iter()) {
-                        if escaped.contains(p) {
-                            escaped.insert(a);
-                        }
-                    }
-                }
-                Terminator::Branch { then_bb, then_args, else_bb, else_args, .. } => {
-                    let tp = &func.blocks[then_bb.0 as usize].params;
-                    for ((p, _), &a) in tp.iter().zip(then_args.iter()) {
-                        if escaped.contains(p) {
-                            escaped.insert(a);
-                        }
-                    }
-                    let ep = &func.blocks[else_bb.0 as usize].params;
-                    for ((p, _), &a) in ep.iter().zip(else_args.iter()) {
-                        if escaped.contains(p) {
-                            escaped.insert(a);
-                        }
-                    }
-                }
-                Terminator::Switch { cases, default, .. } => {
-                    for (_, target, args) in cases {
-                        let params = &func.blocks[target.0 as usize].params;
-                        for ((p, _), &a) in params.iter().zip(args.iter()) {
-                            if escaped.contains(p) {
-                                escaped.insert(a);
-                            }
-                        }
-                    }
-                    let dp = &func.blocks[default.0.0 as usize].params;
-                    for ((p, _), &a) in dp.iter().zip(default.1.iter()) {
-                        if escaped.contains(p) {
-                            escaped.insert(a);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        if escaped.len() == before {
-            break;
-        }
-    }
-
-    // Identify non-escaping `AllocRecord`s whose ONLY remaining uses (if any) are `StoreField`
-    // writes into that dead record (i.e. all `LoadField`s were forwarded by SRA).
-    // Only those records can soundly drop `Effect::Alloc` (so DCE deletes them and their stores);
-    // any record with remaining `LoadField` or other uses still allocates on the heap at runtime!
-    let mut has_non_store_use: HashSet<ValueId> = HashSet::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            match &inst.op {
-                InstOp::StoreField { obj: _, value, .. } => {
-                    has_non_store_use.insert(*value);
-                }
-                _ => visit_inst_operands(&inst.op, |v| {
-                    has_non_store_use.insert(v);
-                }),
-            }
-        }
-        visit_term_operands(&bb.term, |v| {
-            has_non_store_use.insert(v);
-        });
-    }
-    let mut dead_records: HashSet<ValueId> = HashSet::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if matches!(inst.op, InstOp::AllocRecord { .. })
-                && !escaped.contains(&inst.result)
-                && !has_non_store_use.contains(&inst.result)
-            {
-                dead_records.insert(inst.result);
-            }
-        }
+        visit_term_operands(&bb.term, &mut used);
     }
 
     for bb in &mut func.blocks {
         // Track objects freshly allocated in THIS basic block with ZERO intervening GC safepoints
         // (guaranteed to still live in the nursery so write barriers on them are provably redundant!).
-        let mut nursery_local: HashSet<ValueId> = HashSet::new();
+        let mut nursery_local = None;
         for inst in &mut bb.insts {
             match &mut inst.op {
                 InstOp::AllocRecord { fields, .. } => {
-                    if dead_records.contains(&inst.result) {
+                    if dead_records[inst.result.0 as usize] {
                         inst.effect = EffectSet::PURE;
                         report.stack_allocs_promoted += 1;
                     } else {
-                        nursery_local.clear();
-                        if fields.len() <= 32 {
-                            nursery_local.insert(inst.result);
-                        }
+                        nursery_local = (fields.len() <= 32).then_some(inst.result);
                     }
                 }
                 InstOp::StoreField {
@@ -2239,17 +1738,16 @@ fn pass_escape_and_write_barriers(func: &mut SsaFunction, report: &mut OptReport
                     needs_write_barrier,
                     ..
                 } => {
-                    if dead_records.contains(obj) {
+                    if dead_records[obj.0 as usize] {
                         inst.op = InstOp::Const(SsaConst::Unit);
                         inst.effect = EffectSet::PURE;
-                    } else if *needs_write_barrier && nursery_local.contains(obj) {
+                    } else if *needs_write_barrier && nursery_local == Some(*obj) {
                         *needs_write_barrier = false;
                         report.write_barriers_elided += 1;
                     }
                 }
                 _ => {
-                    if inst.effect.contains(Effect::Alloc)
-                        || inst.effect.contains(Effect::Suspend)
+                    if !inst.effect.is_safepoint_free()
                         || matches!(
                             inst.op,
                             InstOp::PushExtent { .. }
@@ -2262,7 +1760,7 @@ fn pass_escape_and_write_barriers(func: &mut SsaFunction, report: &mut OptReport
                                 | InstOp::Operate { .. }
                         )
                     {
-                        nursery_local.clear();
+                        nursery_local = None;
                     }
                 }
             }
@@ -2277,7 +1775,8 @@ fn pass_detect_vectorizable_loops(func: &mut SsaFunction, report: &mut OptReport
     if !func.blocks.iter().flat_map(|b| &b.insts)
         .any(|inst| match inst.op {
             InstOp::UncheckedLoad { .. } | InstOp::UncheckedStore { .. } => true,
-            InstOp::CheckedLoad { .. } | InstOp::CheckedStore { .. } => func.blocks.len() == 4,
+            InstOp::CheckedLoad { .. } | InstOp::CheckedStore { .. }
+            | InstOp::Intrinsic { op: Intrinsic::StrByteAt, .. } => true,
             _ => false,
         })
     {
@@ -2308,7 +1807,9 @@ fn pass_detect_vectorizable_loops(func: &mut SsaFunction, report: &mut OptReport
         // This idiom has a guarded native path and keeps the checked scalar
         // loop for overlaps or bounds failures. Prove it before the general
         // safepoint/Raise filter, without relaxing that filter for other loops.
-        if let Some(idiom) = recognize_affine_transform(func, &lp, &defs) {
+        if let Some(idiom) = recognize_affine_transform(func, &lp, &defs)
+            .or_else(|| vector::memory_region(func, &lp, &preds, &defs, &const_i64))
+        {
             func.vectorizable_loops.push(lp.header);
             func.vector_idioms.push(idiom);
             report.vectorizable_loops += 1;
@@ -2331,17 +1832,20 @@ fn pass_detect_vectorizable_loops(func: &mut SsaFunction, report: &mut OptReport
                 }
             }
         }
-        if !has_unchecked_mem || has_hazard {
-            continue;
-        }
-
-        func.vectorizable_loops.push(lp.header);
-        report.vectorizable_loops += 1;
-
-        // Try recognizing exact vector idioms with 100% soundness checks!
-        if let Some(idiom) = recognize_loop_idiom(func, &lp, &preds, &defs, &const_i64)
+        let safe = has_unchecked_mem && !has_hazard;
+        let specialized = if safe {
+            recognize_loop_idiom(func, &lp, &preds, &defs, &const_i64)
+        } else {
+            None
+        };
+        let idiom = specialized
             .or_else(|| recognize_byte_find_scan(func, &lp, &preds, &defs, &const_i64))
-        {
+            .or_else(|| vector::recognize(func, &lp, &preds, &defs, &const_i64));
+        if safe || idiom.is_some() {
+            func.vectorizable_loops.push(lp.header);
+            report.vectorizable_loops += 1;
+        }
+        if let Some(idiom) = idiom {
             func.vector_idioms.push(idiom);
             report.vector_idioms_detected += 1;
         }
@@ -2570,6 +2074,18 @@ fn clipped_qword(
     (keep_when_true == tests_nonnegative).then_some(input)
 }
 
+fn scan_owner(bound: &SsaInst) -> Option<ValueId> {
+    match &bound.op {
+        InstOp::SliceLen(slice) => Some(*slice),
+        InstOp::Intrinsic { op: Intrinsic::StrByteLen, args } => Some(args[0]),
+        _ => None,
+    }
+}
+
+fn byte_sequence(ty: &Type) -> bool {
+    matches!(ty, Type::String) || matches!(ty, Type::ReadSlice(e) | Type::Slice(e) if **e == Type::Int(IntWidth::U8))
+}
+
 fn recognize_loop_idiom(
     func: &SsaFunction,
     lp: &flisp_ir::NaturalLoop,
@@ -2614,9 +2130,7 @@ fn recognize_loop_idiom(
         return None;
     }
     let (iv, bound) = (cargs[0], cargs[1]);
-    let InstOp::SliceLen(slice_param) = defs.get(&bound)?.op else {
-        return None;
-    };
+    let slice_param = scan_owner(defs.get(&bound)?)?;
     // Verify `slice_param` is a function slice parameter
     let slice_ty = func
         .params
@@ -2655,7 +2169,8 @@ fn recognize_loop_idiom(
     }
     // The backend replaces the entire function, not just the latch.
     if preheader != BlockId(0) || lp.body.len() != 2
-        || !matches!(hparams[acc_idx].1, Type::Int(IntWidth::I64 | IntWidth::U64))
+        || !matches!(hparams[iv_idx].1, Type::Int(IntWidth::I64 | IntWidth::U64 | IntWidth::USize))
+        || !matches!(hparams[acc_idx].1, Type::Int(IntWidth::I64 | IntWidth::U64 | IntWidth::USize))
         || [preheader, lp.header, latch, else_bb].iter().flat_map(|&b| &func.block(b).insts)
             .any(|inst| {
                 !inst.effect.is_subeffect_of(EffectSet::READ)
@@ -2734,7 +2249,7 @@ fn recognize_loop_idiom(
 
     // Idiom 2a: `ByteCountScan` via `next_acc = Select(Eq(buf[i], needle), IntAdd(acc, 1), acc)`
     // (produced from `(if (= (ref buf i) needle) (+ cnt 1) cnt)` after If-Conversion!)
-    if matches!(slice_ty, Type::ReadSlice(e) | Type::Slice(e) if **e == Type::Int(IntWidth::U8))
+    if byte_sequence(slice_ty)
         && let InstOp::Select {
             cond: sel_c,
             then_val,
@@ -2804,15 +2319,17 @@ fn recognize_loop_idiom(
             |id| const_i64.get(&id).map(|&c| c as u64),
             same_element_load,
         );
-        if let Some((scale, bias)) = affine.filter(|(scale, _)| *scale != 0) {
+        if let Some((scale, bias)) = affine.filter(|(scale, _)| *scale != 0)
+            && const_i64.contains_key(&init_acc)
+        {
             return Some(LoopVectorIdiom::U64SumReduction {
                 header: lp.header, slice_param, init_acc, scale, bias, clamp_negative: clipped.is_some(),
             });
         }
     }
     if let Some(rhs_inst) = defs.get(&rhs) {
-        if matches!(slice_ty, Type::ReadSlice(e) | Type::Slice(e) if **e == Type::Int(IntWidth::U8))
-            && matches!(rhs_inst.ty, Type::Int(IntWidth::U64 | IntWidth::I64))
+        if byte_sequence(slice_ty)
+            && matches!(rhs_inst.ty, Type::Int(IntWidth::U64 | IntWidth::I64 | IntWidth::USize))
             && let InstOp::Intrinsic { op: Intrinsic::IntCast, args } = &rhs_inst.op
             && let [byte] = args.as_slice()
             && defs.get(byte).is_some_and(|inst| inst.ty == Type::Int(IntWidth::U8) && element_load(inst, 1))
@@ -2822,7 +2339,7 @@ fn recognize_loop_idiom(
             });
         }
         // Idiom 2b: `ByteCountScan` -> `rhs = Select(Eq(UncheckedLoad(base, iv, stride=1), needle), 1, 0)`!
-        if matches!(slice_ty, Type::ReadSlice(e) | Type::Slice(e) if **e == Type::Int(IntWidth::U8))
+        if byte_sequence(slice_ty)
             && let InstOp::Select {
                 cond: sel_c,
                 then_val,
@@ -2852,7 +2369,6 @@ fn recognize_loop_idiom(
 }
 
 /// Recognize first-index byte search:
-/// `for i in 0..len(bs) { if bs[i] == needle { return i } } return not_found`
 fn recognize_byte_find_scan(
     func: &SsaFunction,
     lp: &flisp_ir::NaturalLoop,
@@ -2860,18 +2376,8 @@ fn recognize_byte_find_scan(
     defs: &HashMap<ValueId, &SsaInst>,
     const_i64: &HashMap<ValueId, i64>,
 ) -> Option<LoopVectorIdiom> {
-    let preheaders: Vec<BlockId> = preds[lp.header.0 as usize]
-        .iter()
-        .copied()
-        .filter(|p| !lp.body.contains(p))
-        .collect();
-    if preheaders.len() != 1 || lp.latches.len() != 1 {
-        return None;
-    }
-    let preheader = preheaders[0];
-    if preheader != BlockId(0) {
-        return None;
-    }
+    let preheader = loop_bounds::preheader(func, lp, preds)?;
+    if preheader != BlockId(0) || lp.latches.len() != 1 { return None; }
     let latch = lp.latches[0];
     let hparams = &func.block(lp.header).params;
     if hparams.len() != 1 {
@@ -2881,14 +2387,8 @@ fn recognize_byte_find_scan(
     if !matches!(iv_ty, Type::Int(IntWidth::USize | IntWidth::I64 | IntWidth::U64)) {
         return None;
     }
-    // Preheader must jump to header with `iv = 0`.
-    let Terminator::Jump { target: ph_t, args: ref ph_args } = func.block(preheader).term else {
-        return None;
-    };
-    if ph_t != lp.header || ph_args.len() != 1 || const_i64.get(&ph_args[0]) != Some(&0) {
-        return None;
-    }
-    // Header branches on `Lt(iv, SliceLen(slice_param))` -> (check_bb, not_found_bb)
+    let Terminator::Jump { args: initial, .. } = &func.block(preheader).term else { return None };
+    let &[first] = initial.as_slice() else { return None };
     let Terminator::Branch { cond, then_bb: check_bb, else_bb: not_found_bb, .. } =
         func.block(lp.header).term
     else {
@@ -2900,17 +2400,27 @@ fn recognize_byte_find_scan(
     if cargs.len() != 2 || cargs[0] != iv {
         return None;
     }
-    let InstOp::SliceLen(slice_param) = defs.get(&cargs[1])?.op else {
-        return None;
+    let end = cargs[1];
+    let start = (const_i64.get(&first) != Some(&0)).then_some(first);
+    let slice_param = if start.is_some() {
+        let index_param = |id| func.params.iter().any(|(v, ty)| *v == id && *ty == Type::Int(IntWidth::USize));
+        if !index_param(first) || !index_param(end) || func.params.len() > 4
+            || !matches!(func.params.first(), Some((_, Type::String)))
+            || func.params[1..].iter().any(|(_, ty)| !matches!(ty, Type::Int(IntWidth::USize | IntWidth::U8)))
+        {
+            return None;
+        }
+        func.params[0].0
+    } else {
+        let owner = scan_owner(defs.get(&end)?)?;
+        if !byte_sequence(&func.params.iter().find(|(v, _)| *v == owner)?.1) { return None; }
+        owner
     };
-    let slice_ty = func.params.iter().find(|(v, _)| *v == slice_param).map(|(_, t)| t)?;
-    if !matches!(slice_ty, Type::ReadSlice(e) | Type::Slice(e) if **e == Type::Int(IntWidth::U8)) {
-        return None;
-    }
     // `not_found_bb` returns a loop-invariant value `not_found`.
     let Terminator::Return(not_found) = func.block(not_found_bb).term else {
         return None;
     };
+    if start.is_some() && not_found != end { return None; }
     let not_found_in_loop = lp.body.iter().any(|&b| {
         func.block(b).params.iter().any(|&(p, _)| p == not_found)
             || func.block(b).insts.iter().any(|i| i.result == not_found)
@@ -2935,6 +2445,11 @@ fn recognize_byte_find_scan(
         _ => return None,
     };
     let is_byte_load = |v: ValueId| -> bool {
+        if start.is_some() {
+            return func.block(check_bb).insts.iter().any(|i| i.result == v
+                && matches!(&i.op, InstOp::Intrinsic { op: Intrinsic::StrByteAt, args }
+                    if args.as_slice() == [slice_param, iv]));
+        }
         defs.get(&v).is_some_and(|inst| {
             matches!(
                 inst.op,
@@ -2947,10 +2462,10 @@ fn recognize_byte_find_scan(
             )
         })
     };
-    let needle = if is_byte_load(eq_args[0]) {
-        eq_args[1]
+    let (load, needle) = if is_byte_load(eq_args[0]) {
+        (eq_args[0], eq_args[1])
     } else if is_byte_load(eq_args[1]) {
-        eq_args[0]
+        (eq_args[1], eq_args[0])
     } else {
         return None;
     };
@@ -3001,8 +2516,8 @@ fn recognize_byte_find_scan(
     if !next_iv_ok {
         return None;
     }
-    // All instructions in the function must be read-only, call-free, and safepoint-free.
     if func.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        if start.is_some() && inst.result == load { return false; }
         !inst.effect.is_subeffect_of(EffectSet::READ)
             || matches!(
                 inst.op,
@@ -3023,379 +2538,56 @@ fn recognize_byte_find_scan(
         slice_param,
         needle,
         not_found,
+        start,
     })
 }
 
-/// Pass 7B: General 4x Counted Loop Unrolling with Pointer-Load Hoisting (MLP)
-/// and Dual-Accumulator Associative Reduction Splitting.
-///
-/// Targets compact read-only counted loops (`0..bound` step `+1`) that are not
-/// already matched by a specialized SIMD vector idiom and contain slice/field loads.
+#[path = "unroll.rs"]
+mod unroll;
+
 fn pass_unroll_counted_loops(func: &mut SsaFunction, _report: &mut OptReport) {
     let specialized_headers: HashSet<BlockId> = func
         .vector_idioms
         .iter()
-        .filter_map(|idiom| match idiom {
-            LoopVectorIdiom::U64SumReduction { header, .. }
+        .map(|idiom| match idiom {
+            LoopVectorIdiom::VectorLoop { header, .. }
+            | LoopVectorIdiom::BufferTransfer { header, .. }
+            | LoopVectorIdiom::ByteMap { header, .. }
+            | LoopVectorIdiom::LoopRegion { header, .. }
+            | LoopVectorIdiom::U64SumReduction { header, .. }
             | LoopVectorIdiom::ByteSumReduction { header, .. }
             | LoopVectorIdiom::ByteCountScan { header, .. }
             | LoopVectorIdiom::ByteFindScan { header, .. }
-            | LoopVectorIdiom::U64AffineTransform { header, .. } => Some(*header),
+            | LoopVectorIdiom::U64AffineTransform { header, .. } => *header,
         })
         .collect();
 
-    let dom = DomTree::compute(func);
-    let loops = find_natural_loops(func, &dom);
-    if loops.is_empty() {
-        return;
-    }
-    let preds = func.predecessors();
-
-    let mut const_i64: HashMap<ValueId, i64> = HashMap::new();
-    let mut def_loc: HashMap<ValueId, (BlockId, usize)> = HashMap::new();
-    for bb in &func.blocks {
-        for (iidx, inst) in bb.insts.iter().enumerate() {
-            def_loc.insert(inst.result, (bb.id, iidx));
-            if let InstOp::Const(ref c) = inst.op {
-                if let Some(v) = const_as_i64(c) {
-                    const_i64.insert(inst.result, v);
-                }
-            }
-        }
-    }
-
-    let mut touched_blocks: HashSet<BlockId> = HashSet::new();
-    for lp in loops {
-        if specialized_headers.contains(&lp.header) || lp.body.len() != 2 || lp.latches.len() != 1 {
-            continue;
-        }
-        let preheaders: Vec<BlockId> = preds[lp.header.0 as usize]
-            .iter()
-            .copied()
-            .filter(|p| !lp.body.contains(p))
-            .collect();
-        if preheaders.len() != 1 {
-            continue;
-        }
-        let preheader = preheaders[0];
-        // Never hoist speculative loads/pointers into a multi-successor branching predecessor.
-        if !matches!(func.block(preheader).term, Terminator::Jump { target, .. } if target == lp.header) {
-            continue;
-        }
-        let latch = lp.latches[0];
-        if latch == lp.header
-            || touched_blocks.contains(&preheader)
-            || touched_blocks.contains(&lp.header)
-            || touched_blocks.contains(&latch)
-        {
-            continue;
-        }
-
-        // Verify preheader jumps cleanly to header and latch jumps back to header.
-        let Terminator::Jump {
-            target: ph_t,
-            args: ph_args,
-        } = func.block(preheader).term.clone()
-        else {
-            continue;
-        };
-        if ph_t != lp.header {
-            continue;
-        }
-        let Terminator::Jump {
-            target: l_t,
-            args: l_args,
-        } = func.block(latch).term.clone()
-        else {
-            continue;
-        };
-        if l_t != lp.header {
-            continue;
-        }
-
-        // Verify header has only `cond = Lt(iv, bound)` and branches cleanly to `(latch, exit)`.
-        let header_bb = func.block(lp.header);
-        if header_bb.params.is_empty() || header_bb.params.len() > 3 || header_bb.insts.len() != 1 {
-            continue;
-        }
-        let Terminator::Branch {
-            cond,
-            then_bb,
-            ref then_args,
-            ..
-        } = header_bb.term
-        else {
-            continue;
-        };
-        if then_bb != latch || !then_args.is_empty() || header_bb.insts[0].result != cond {
-            continue;
-        }
-        let InstOp::Intrinsic {
-            op: Intrinsic::Lt,
-            args: ref cargs,
-        } = header_bb.insts[0].op
-        else {
-            continue;
-        };
-        if cargs.len() != 2 {
-            continue;
-        }
-        let (iv, bound) = (cargs[0], cargs[1]);
-        let Some(iv_idx) = header_bb.params.iter().position(|(v, _)| *v == iv) else {
-            continue;
-        };
-        // `bound` MUST be loop-invariant so `end2 = bound & !1` in preheader dominates all uses!
-        let bound_in_loop = header_bb.params.iter().any(|(v, _)| *v == bound)
-            || def_loc.get(&bound).is_some_and(|&(b, _)| lp.body.contains(&b));
-        if bound_in_loop {
-            continue;
-        }
-        let iv_width = match header_bb.params[iv_idx].1 {
-            Type::Int(w @ (IntWidth::USize | IntWidth::U64 | IntWidth::I64)) => w,
-            _ => continue,
-        };
-        if const_i64.get(&ph_args[iv_idx]) != Some(&0) {
-            continue;
-        }
-
-        // Verify latch is compact, read-only, safepoint-free, increments iv by +1, and has memory loads.
-        let latch_bb = func.block(latch);
-        if !latch_bb.params.is_empty() || latch_bb.insts.len() > 16 {
-            continue;
-        }
-        let has_mem_load = latch_bb
-            .insts
-            .iter()
-            .any(|i| matches!(i.op, InstOp::UncheckedLoad { .. } | InstOp::LoadField { .. }));
-        let header_inst_defs: HashSet<ValueId> = header_bb.insts.iter().map(|i| i.result).collect();
-        let latch_uses_header_inst = latch_bb.insts.iter().any(|i| {
-            let mut uses_header = false;
-            visit_inst_operands(&i.op, |v| uses_header |= header_inst_defs.contains(&v));
-            uses_header
-        });
-        let latch_safe = has_mem_load
-            && !latch_uses_header_inst
-            && latch_bb.insts.iter().all(|i| {
-                i.effect.is_subeffect_of(EffectSet::READ)
-                    && !matches!(
-                        i.op,
-                        InstOp::CallDirect { .. } | InstOp::CallIndirect { .. }
-                    )
-            });
-        if !latch_safe {
-            continue;
-        }
-
-        // Verify `l_args[iv_idx] = IntAdd(iv, 1)` defined in `latch`.
-        let next_iv = l_args[iv_idx];
-        let Some(&(nblk, nidx)) = def_loc.get(&next_iv) else {
-            continue;
-        };
-        if nblk != latch {
-            continue;
-        }
-        let step_ok = match &latch_bb.insts[nidx].op {
-            InstOp::Intrinsic {
-                op: Intrinsic::IntAdd,
-                args,
-            } if args.len() == 2 => {
-                (args[0] == iv && const_i64.get(&args[1]) == Some(&1))
-                    || (args[1] == iv && const_ints_eq(&const_i64, args[0], 1))
-            }
-            _ => false,
-        };
-        if !step_ok {
-            continue;
-        }
-
-        let hparams = header_bb.params.clone();
-        let latch_insts = latch_bb.insts.clone();
-        let cond_origin = header_bb.insts[0].origin;
-
-        // Build 3 new blocks: `unroll_hdr`, `unroll_body`, `tail_preheader` (2x unrolled,
-        // halving loop branch/increment overhead while keeping register pressure minimal!).
-        let u_hdr_id = BlockId(func.blocks.len() as u32);
-        let u_body_id = BlockId(func.blocks.len() as u32 + 1);
-        let tail_ph_id = BlockId(func.blocks.len() as u32 + 2);
-
-        let make_iv_const = |v: u64| -> SsaConst {
-            if iv_width.is_signed() {
-                SsaConst::Int(v as i64, iv_width)
-            } else {
-                SsaConst::UInt(v, iv_width)
-            }
-        };
-
-        // Preheader: compute `end2 = bound & !1`, constants `1, 2`, and jump to `unroll_hdr`.
-        let c_mask = func.fresh_value();
-        let end2 = func.fresh_value();
-        let c1 = func.fresh_value();
-        let c2 = func.fresh_value();
-        let iv_ty = Type::Int(iv_width);
-        {
-            let ph = func.block_mut(preheader);
-            ph.insts.push(SsaInst {
-                result: c_mask,
-                ty: iv_ty.clone(),
-                op: InstOp::Const(make_iv_const(!1u64)),
-                effect: EffectSet::PURE,
-                origin: OriginId::DUMMY,
-            });
-            ph.insts.push(SsaInst {
-                result: end2,
-                ty: iv_ty.clone(),
-                op: InstOp::Intrinsic {
-                    op: Intrinsic::BitAnd,
-                    args: vec![bound, c_mask],
-                },
-                effect: EffectSet::PURE,
-                origin: OriginId::DUMMY,
-            });
-            for (cv, val) in [(c1, 1u64), (c2, 2)] {
-                ph.insts.push(SsaInst {
-                    result: cv,
-                    ty: iv_ty.clone(),
-                    op: InstOp::Const(make_iv_const(val)),
-                    effect: EffectSet::PURE,
-                    origin: OriginId::DUMMY,
-                });
-            }
-        }
-
-        // Create unrolled header params & preheader jump args.
-        let mut u_hdr_params: Vec<(ValueId, Type)> = Vec::new();
-        let mut u_init_args: Vec<ValueId> = Vec::new();
-        let mut param_map: Vec<ValueId> = vec![ValueId(0); hparams.len()];
-
-        for (pidx, &(_, ref pty)) in hparams.iter().enumerate() {
-            let v0 = func.fresh_value();
-            u_hdr_params.push((v0, pty.clone()));
-            u_init_args.push(ph_args[pidx]);
-            param_map[pidx] = v0;
-        }
-        func.block_mut(preheader).term = Terminator::Jump {
-            target: u_hdr_id,
-            args: u_init_args,
-        };
-
-        let u_iv = param_map[iv_idx];
-        let u_cond = func.fresh_value();
-        let u_hdr_block = flisp_ir::BasicBlock {
-            id: u_hdr_id,
-            params: u_hdr_params,
-            insts: vec![SsaInst {
-                result: u_cond,
-                ty: Type::Bool,
-                op: InstOp::Intrinsic {
-                    op: Intrinsic::Lt,
-                    args: vec![u_iv, end2],
-                },
-                effect: EffectSet::PURE,
-                origin: cond_origin,
-            }],
-            term: Terminator::Branch {
-                cond: u_cond,
-                then_bb: u_body_id,
-                then_args: vec![],
-                else_bb: tail_ph_id,
-                else_args: vec![],
-            },
-        };
-
-        // Build `unroll_body`: 2 lanes sequentially (minimal live registers; OoO ROB overlaps loads).
-        let mut body_insts: Vec<SsaInst> = Vec::new();
-        let iv1 = func.fresh_value();
-        body_insts.push(SsaInst {
-            result: iv1,
-            ty: iv_ty.clone(),
-            op: InstOp::Intrinsic {
-                op: Intrinsic::IntAdd,
-                args: vec![u_iv, c1],
-            },
-            effect: EffectSet::PURE,
-            origin: OriginId::DUMMY,
-        });
-        let u_next_iv = func.fresh_value();
-        body_insts.push(SsaInst {
-            result: u_next_iv,
-            ty: iv_ty.clone(),
-            op: InstOp::Intrinsic {
-                op: Intrinsic::IntAdd,
-                args: vec![u_iv, c2],
-            },
-            effect: EffectSet::PURE,
-            origin: OriginId::DUMMY,
-        });
-        let lane_ivs = [u_iv, iv1];
-        let lane_next_ivs = [iv1, u_next_iv];
-        let mut cur_state = param_map.clone();
-
-        for lane in 0..2 {
-            let mut lmap: HashMap<ValueId, ValueId> = HashMap::new();
-            lmap.insert(iv, lane_ivs[lane]);
-            lmap.insert(next_iv, lane_next_ivs[lane]);
-            for (pidx, &(pv, _)) in hparams.iter().enumerate() {
-                if pidx != iv_idx {
-                    lmap.insert(pv, cur_state[pidx]);
-                }
-            }
-            for (iidx, src_inst) in latch_insts.iter().enumerate() {
-                if iidx == nidx {
-                    continue;
-                }
-                let nv = func.fresh_value();
-                let mut cloned = src_inst.clone();
-                cloned.result = nv;
-                rewrite_operands(&mut cloned.op, &lmap);
-                lmap.insert(src_inst.result, nv);
-                body_insts.push(cloned);
-            }
-            for pidx in 0..hparams.len() {
-                if pidx != iv_idx {
-                    cur_state[pidx] = lmap.get(&l_args[pidx]).copied().unwrap_or(l_args[pidx]);
-                }
-            }
-        }
-
-        let mut u_back_args: Vec<ValueId> = Vec::new();
-        for pidx in 0..hparams.len() {
-            if pidx == iv_idx {
-                u_back_args.push(u_next_iv);
-            } else {
-                u_back_args.push(cur_state[pidx]);
-            }
-        }
-        let u_body_block = flisp_ir::BasicBlock {
-            id: u_body_id,
-            params: vec![],
-            insts: body_insts,
-            term: Terminator::Jump {
-                target: u_hdr_id,
-                args: u_back_args,
-            },
-        };
-
-        let tail_ph_block = flisp_ir::BasicBlock {
-            id: tail_ph_id,
-            params: vec![],
-            insts: vec![],
-            term: Terminator::Jump {
-                target: lp.header,
-                args: param_map,
-            },
-        };
-
-        func.blocks.push(u_hdr_block);
-        func.blocks.push(u_body_block);
-        func.blocks.push(tail_ph_block);
-        touched_blocks.insert(preheader);
-        touched_blocks.insert(lp.header);
-        touched_blocks.insert(latch);
-    }
+    unroll::run(func, &specialized_headers);
 }
 
-fn const_ints_eq(map: &HashMap<ValueId, i64>, v: ValueId, target: i64) -> bool {
-    map.get(&v) == Some(&target)
+fn merge_identical_params(func: &SsaFunction, copies: &mut HashMap<ValueId, ValueId>) {
+    if !func.blocks.iter().any(|b| b.params.len() > 1) { return; }
+    let mut classes = vec![0usize; func.next_value as usize];
+    let mut leaders = HashMap::new();
+    for block in &func.blocks {
+        visit_edges(&block.term, |target, args| {
+            if args.len() < 2 { return; }
+            leaders.clear();
+            for (i, (&arg, &(param, _))) in args.iter().zip(&func.block(target).params).enumerate() {
+                let class = &mut classes[param.0 as usize];
+                let value = copies.get(&arg).copied().unwrap_or(arg);
+                *class = *leaders.entry((*class, value)).or_insert(i + 1);
+            }
+        });
+    }
+    for block in &func.blocks {
+        for (i, (param, ty)) in block.params.iter().enumerate().skip(1) {
+            let leader = classes[param.0 as usize];
+            if leader != 0 && leader <= i && block.params[leader - 1].1 == *ty {
+                copies.insert(*param, block.params[leader - 1].0);
+            }
+        }
+    }
 }
 
 /// Pass 8: Copy Propagation & Linear O(N) Def-Use Worklist Dead Code Elimination (DCE).
@@ -3418,6 +2610,7 @@ fn pass_dce(func: &mut SsaFunction, report: &mut OptReport) {
             }
         }
     }
+    merge_identical_params(func, &mut copies);
     if !copies.is_empty() {
         for bb in &mut func.blocks {
             for inst in &mut bb.insts {
@@ -3526,54 +2719,43 @@ fn refine_module_effects(module: &mut SsaModule) {
 
 // ---- Helpers ----
 
-fn get_all_edge_args(term: &Terminator, target: BlockId, pidx: usize) -> Vec<ValueId> {
-    let mut out = Vec::new();
+fn visit_edges<'a>(term: &'a Terminator, mut edge: impl FnMut(BlockId, &'a [ValueId])) {
     match term {
-        Terminator::Jump { target: t, args } if *t == target => {
-            if let Some(&v) = args.get(pidx) {
-                out.push(v);
-            }
-        }
-        Terminator::Branch {
-            then_bb,
-            then_args,
-            else_bb,
-            else_args,
-            ..
-        } => {
-            if *then_bb == target {
-                if let Some(&v) = then_args.get(pidx) {
-                    out.push(v);
-                }
-            }
-            if *else_bb == target {
-                if let Some(&v) = else_args.get(pidx) {
-                    out.push(v);
-                }
-            }
+        Terminator::Jump { target, args } => edge(*target, args),
+        Terminator::Branch { then_bb, then_args, else_bb, else_args, .. } => {
+            edge(*then_bb, then_args);
+            edge(*else_bb, else_args);
         }
         Terminator::Switch { cases, default, .. } => {
-            for (_, tb, a) in cases {
-                if *tb == target {
-                    if let Some(&v) = a.get(pidx) {
-                        out.push(v);
-                    }
-                }
+            for (_, target, args) in cases {
+                edge(*target, args);
             }
-            if default.0 == target {
-                if let Some(&v) = default.1.get(pidx) {
-                    out.push(v);
-                }
-            }
+            edge(default.0, &default.1);
         }
         _ => {}
     }
-    out
+}
+
+fn visit_edges_mut(term: &mut Terminator, mut edge: impl FnMut(BlockId, &mut Vec<ValueId>)) {
+    match term {
+        Terminator::Jump { target, args } => edge(*target, args),
+        Terminator::Branch { then_bb, then_args, else_bb, else_args, .. } => {
+            edge(*then_bb, then_args);
+            edge(*else_bb, else_args);
+        }
+        Terminator::Switch { cases, default, .. } => {
+            for (_, target, args) in cases {
+                edge(*target, args);
+            }
+            edge(default.0, &mut default.1);
+        }
+        _ => {}
+    }
 }
 
 fn same_const(a: &SsaConst, b: &SsaConst) -> bool {
     match (a, b) {
-        (SsaConst::Unit, SsaConst::Unit) => true,
+        (SsaConst::Unit, SsaConst::Unit) | (SsaConst::NullRef, SsaConst::NullRef) => true,
         (SsaConst::Bool(x), SsaConst::Bool(y)) => x == y,
         (SsaConst::Char(x), SsaConst::Char(y)) => x == y,
         (SsaConst::Int(x, w1), SsaConst::Int(y, w2)) => x == y && w1 == w2,
@@ -3582,7 +2764,6 @@ fn same_const(a: &SsaConst, b: &SsaConst) -> bool {
             w1 == w2 && x.to_bits() == y.to_bits()
         }
         (SsaConst::Symbol(x), SsaConst::Symbol(y)) => x == y,
-        (SsaConst::FuncRef(x), SsaConst::FuncRef(y)) => x == y,
         _ => false,
     }
 }
@@ -3616,16 +2797,6 @@ fn zero_const_for(ty: &Type) -> SsaConst {
         Type::Int(w) if !w.is_signed() => SsaConst::UInt(0, *w),
         Type::Int(w) => SsaConst::Int(0, *w),
         _ => SsaConst::Int(0, IntWidth::I64),
-    }
-}
-
-fn wrapped_int(bits: u64, width: IntWidth) -> SsaConst {
-    let shift = 64 - width.bits();
-    let bits = bits << shift;
-    if width.is_signed() {
-        SsaConst::Int((bits as i64) >> shift, width)
-    } else {
-        SsaConst::UInt(bits >> shift, width)
     }
 }
 
@@ -3671,28 +2842,7 @@ fn fold_const_bin(op: Intrinsic, a: &SsaConst, b: &SsaConst) -> Option<SsaConst>
         (SsaConst::UInt(x, width), SsaConst::UInt(y, _)) => (*x, *y, *width),
         _ => return None,
     };
-    let bits = match op {
-        Intrinsic::IntAdd => x.wrapping_add(y),
-        Intrinsic::IntSub => x.wrapping_sub(y),
-        Intrinsic::IntMul => x.wrapping_mul(y),
-        Intrinsic::BitAnd => x & y,
-        Intrinsic::BitOr => x | y,
-        Intrinsic::BitXor => x ^ y,
-        Intrinsic::Eq => return Some(SsaConst::Bool(x == y)),
-        Intrinsic::Ne => return Some(SsaConst::Bool(x != y)),
-        Intrinsic::Lt | Intrinsic::Le | Intrinsic::Gt | Intrinsic::Ge => {
-            let cmp = if width.is_signed() { (x as i64).cmp(&(y as i64)) } else { x.cmp(&y) };
-            return Some(SsaConst::Bool(match op {
-                Intrinsic::Lt => cmp.is_lt(),
-                Intrinsic::Le => !cmp.is_gt(),
-                Intrinsic::Gt => cmp.is_gt(),
-                Intrinsic::Ge => !cmp.is_lt(),
-                _ => unreachable!(),
-            }));
-        }
-        _ => return None,
-    };
-    Some(wrapped_int(bits, width))
+    fold_int_binary(op, x, y, width)
 }
 
 fn remap_term_blocks(term: &mut Terminator, map: &HashMap<BlockId, BlockId>) {
@@ -3894,7 +3044,7 @@ mod tests {
     use flisp_syntax::read_all;
     use flisp_types::TypeChecker;
 
-    fn lower_for_test(src: &str) -> (SsaModule, crate::peval::PevalReport) {
+    pub(super) fn lower_for_test(src: &str) -> (SsaModule, crate::peval::PevalReport) {
         let mut sm = SourceMap::new();
         let fid = sm.add_file("opt.fl", src);
         let mut syms = SymbolInterner::new();
@@ -3916,6 +3066,363 @@ mod tests {
         let (mut ssa, preport) = lower_for_test(src);
         let oreport = optimize_ssa_module(&mut ssa, &OptConfig::default());
         (ssa, preport, oreport)
+    }
+
+    fn scalar_loop(src: &str) -> SsaFunction {
+        let (mut module, _) = lower_for_test(src);
+        optimize_ssa_module(&mut module, &OptConfig { enable_vectorize: false, ..Default::default() });
+        module.functions.remove(0)
+    }
+
+    #[test]
+    fn integer_facts_extract_packed_lanes_and_remove_lossless_conversions() {
+        for expr in [
+            "(as-u8 (bit-or (as-u16 x) (shl (as-u16 y) 8u32)))",
+            "(as-u8 (shr (+ (shl (as-u16 x) 8u32) (as-u16 y)) 8u32))",
+            "(as-u8 (bit-and (as-u32 (as-u16 x)) 255u32))",
+            "(as-u8 (as-i64 (as-i16 x)))",
+            "(as-u8 (shr (shl (as-i16 x) 7u32) 7u32))",
+            "(as-u8 (% (as-u16 x) 300u16))",
+        ] {
+            let f = scalar_loop(&format!("(defn lane ((x U8) (y U8)) U8 {expr})"));
+            assert!(matches!(f.blocks[0].term, Terminator::Return(v) if v == f.params[0].0), "{expr}");
+            assert!(f.effects.is_pure(), "{expr}");
+        }
+    }
+
+    #[test]
+    fn integer_facts_fold_disjoint_comparisons_joins_and_selects() {
+        for (expr, result) in [
+            ("(= (bit-or x 8u8) 16u8)", false),
+            ("(!= (bit-and (+ (* x 4u8) 1u8) 3u8) 1u8)", false),
+            ("(<= (+ (* (as-u16 x) 10u16) 9u16) 2559u16)", true),
+            ("(>= (as-i16 (as-i8 x)) -128i16)", true),
+            ("(< (if c 32u8 41u8) 42u8)", true),
+            ("(> (popcnt (bit-and x 85u8)) 4u32)", false),
+            ("(= (if (> (shr x 4u32) 15u8) x 2u8) 2u8)", true),
+            ("(= (shr -128i8 7u32) -1i8)", true),
+        ] {
+            let f = scalar_loop(&format!("(defn compare ((x U8) (c Bool)) Bool {expr})"));
+            let block = &f.blocks[0];
+            let Terminator::Return(v) = block.term else { panic!("{expr}") };
+            assert!(block.insts.iter().any(|i| i.result == v && matches!(i.op,
+                InstOp::Const(SsaConst::Bool(b)) if b == result)), "{expr}");
+        }
+    }
+
+    #[test]
+    fn integer_facts_preserve_shift_masks_sign_wrap_and_loop_exits() {
+        for (expr, expected) in [("(shr (shl x 3u32) 3u32)", 31), ("(shl (shr x 3u32) 3u32)", 248)] {
+            let f = scalar_loop(&format!("(defn extract ((x U8)) U8 {expr})"));
+            let block = &f.blocks[0];
+            let Terminator::Return(v) = block.term else { panic!("{expr}") };
+            let def = |id| block.insts.iter().find(|i| i.result == id).unwrap();
+            let InstOp::Intrinsic { op: Intrinsic::BitAnd, args } = &def(v).op else { panic!("{expr}") };
+            assert_eq!(args[0], f.params[0].0);
+            assert!(matches!(def(args[1]).op, InstOp::Const(SsaConst::UInt(n, IntWidth::U8)) if n == expected));
+        }
+        for expr in [
+            "(< (as-i16 (as-i8 x)) 0i16)",
+            "(= (+ x 1u8) 0u8)",
+            "(= (* x 4u8) 0u8)",
+            "(< (shr (shl (as-i16 x) 8u32) 8u32) 0i16)",
+            "(>= z z)",
+        ] {
+            let f = scalar_loop(&format!("(defn compare ((x U8) (z F64)) Bool {expr})"));
+            let block = &f.blocks[0];
+            let Terminator::Return(v) = block.term else { panic!("{expr}") };
+            assert!(block.insts.iter().any(|i| i.result == v && matches!(i.op, InstOp::Intrinsic { .. })), "{expr}");
+        }
+        let f = scalar_loop("(defn count () U8 (loop ((i 0u8)) (if (< i 200u8) (recur (+ i 1u8)) i)))");
+        assert!(f.blocks.iter().any(|b| matches!(b.term, Terminator::Branch { .. })));
+        assert!(f.blocks.iter().any(|b| matches!(b.term, Terminator::Return(_))));
+    }
+
+    #[test]
+    fn integer_facts_keep_faults_and_writes_when_the_result_is_known() {
+        let (ssa, _, _) = compile_and_opt(r#"
+            (defn safe ((n U32)) U8 (shl 0u8 (bit-and n 7u32)))
+            (defn wide ((n U32)) U8 (bit-and (shl 0u8 (bit-and n 15u32)) 0u8))
+            (defn invalid ((x U8)) U8 (bit-and (shr x 8u32) 0u8))
+            (defn divide ((x U8)) Bool (< (as-u16 (/ 1u8 x)) 256u16))
+            (defn read-byte ((s String)) Bool (< (as-u16 (string-byte-at s 0usize)) 256u16))
+            (defn write-byte ((xs (Slice U8)) (x U8)) Bool
+              (< (as-u16 (begin (set! xs 0usize x) x)) 256u16))
+        "#);
+        let get = |name| ssa.functions.iter().find(|f| f.name == name).unwrap();
+        assert!(get("safe").effects.is_pure());
+        for name in ["safe", "wide", "invalid", "divide", "read-byte", "write-byte"] {
+            let f = get(name);
+            let block = &f.blocks[0];
+            let Terminator::Return(v) = block.term else { panic!("{name}") };
+            assert!(block.insts.iter().any(|i| i.result == v && matches!(i.op,
+                InstOp::Const(SsaConst::UInt(0, IntWidth::U8) | SsaConst::Bool(true)))), "{name}");
+            if name != "safe" {
+                assert!(block.insts.iter().any(|i| i.effect.contains(Effect::Raise)), "{name}");
+            }
+        }
+        assert!(get("write-byte").effects.contains(Effect::Write));
+    }
+
+    #[test]
+    fn unsigned_power_of_two_reductions_preserve_width_and_remove_traps() {
+        for w in [IntWidth::U8, IntWidth::U16, IntWidth::U32, IntWidth::U64, IntWidth::USize] {
+            let ty = w.name();
+            for n in [2u64, 1 << (w.bits() - 1)] {
+                let src = format!(r#"
+                    (defn quotient ((x {ty})) {ty} (/ x {n}))
+                    (defn residue ((x {ty})) {ty} (% x {n}))
+                "#);
+                let (ssa, _, _) = compile_and_opt(&src);
+                for (name, expected, value, width) in [
+                    ("quotient", Intrinsic::Shr, u64::from(n.trailing_zeros()), IntWidth::U32),
+                    ("residue", Intrinsic::BitAnd, n - 1, w),
+                ] {
+                    let f = ssa.functions.iter().find(|f| f.name == name).unwrap();
+                    assert!(f.effects.is_pure(), "{src}");
+                    let block = &f.blocks[0];
+                    let Terminator::Return(result) = block.term else { panic!("{src}") };
+                    let def = |id| block.insts.iter().find(|i| i.result == id).unwrap();
+                    let InstOp::Intrinsic { op, args } = &def(result).op else { panic!("{src}") };
+                    assert_eq!((*op, args[0]), (expected, f.params[0].0), "{src}");
+                    assert_eq!(def(args[1]).ty, Type::Int(width));
+                    assert!(matches!(def(args[1]).op, InstOp::Const(SsaConst::UInt(v, t))
+                        if (v, t) == (value, width)), "{src}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsigned_power_of_two_reductions_keep_observable_errors() {
+        let (ssa, _, _) = compile_and_opt(r#"
+            (defn same ((x U64)) U64 (/ x 1u64))
+            (defn none ((x U64)) U64 (% x 1u64))
+            (defn checked ((x U64)) U64 (% (/ 1u64 x) 1u64))
+            (defn quotient ((x U64)) U64 (/ x 0u64))
+            (defn residue ((x U64)) U64 (% x 0u64))
+            (defn variable ((x USize) (n USize)) USize (% x n))
+            (defn odd ((x U16)) U16 (/ x 3u16))
+            (defn signed ((x I8)) I8 (/ x 2i8))
+            (defn negative ((x I8)) I8 (% x 2i8))
+            (defn overflow ((x I8)) I8 (/ x -1i8))
+            (defn remainder ((x I8)) I8 (% x -1i8))
+        "#);
+        let get = |name| ssa.functions.iter().find(|f| f.name == name).unwrap();
+        let same = get("same");
+        assert!(same.effects.is_pure());
+        let Terminator::Return(result) = same.blocks[0].term else { panic!() };
+        assert!(result == same.params[0].0 || same.blocks[0].insts.iter().any(|i|
+            i.result == result && matches!(i.op, InstOp::Copy(v) if v == same.params[0].0)));
+        assert!(get("none").effects.is_pure());
+        for name in ["none", "checked"] {
+            let block = &get(name).blocks[0];
+            let Terminator::Return(result) = block.term else { panic!() };
+            assert!(block.insts.iter().any(|i| i.result == result && matches!(i.op,
+                InstOp::Const(SsaConst::UInt(0, IntWidth::U64)))));
+        }
+        for name in ["checked", "quotient", "residue", "variable", "odd", "signed", "negative", "overflow", "remainder"] {
+            let f = get(name);
+            assert!(f.effects.contains(Effect::Raise), "{name}");
+            assert!(f.blocks[0].insts.iter().any(|i| matches!(i.op, InstOp::Intrinsic {
+                op: Intrinsic::IntDiv | Intrinsic::IntRem, ..
+            })), "{name}");
+        }
+    }
+
+    #[test]
+    fn byte_copy_elision_exposes_a_bounds_proven_scan() {
+        let f = scalar_loop(r#"
+            (defn sum ((s String)) USize
+              (let ((v (buffer->read-slice (string->bytes s))))
+                (loop ((i 0usize) (acc 0usize))
+                  (if (< i (length v))
+                      (recur (+ i 1usize) (+ acc (as-usize (ref v i)))) acc))))
+        "#);
+        assert_eq!(f.effects, EffectSet::READ);
+        assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
+            InstOp::SliceDataPtr { slice, elem_stride: 1 } if slice == f.params[0].0)));
+    }
+
+    #[test]
+    fn string_byte_bounds_require_the_same_owner_and_non_wrapping_iteration() {
+        for (limit, start, condition, step, safe) in [
+            ("s", "0usize", "!=", 1, true),
+            ("s", "start", "<", 2, true),
+            ("s", "start", "!=", 1, false),
+            ("s", "0usize", "!=", 2, false),
+            ("other", "0usize", "<", 1, false),
+            ("s", "0usize", "<=", 1, false),
+        ] {
+            let src = format!(r#"
+                (defn sum ((s String) (other String) (start USize)) U64
+                  (loop ((i {start}) (acc 0u64))
+                    (if ({condition} i (string-byte-len {limit}))
+                        (recur (+ i {step}usize) (+ acc (as-u64 (string-byte-at s i)))) acc)))
+            "#);
+            let f = scalar_loop(&src);
+            assert_eq!(f.effects.contains(Effect::Raise), !safe, "{src}");
+            assert_eq!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i.op,
+                InstOp::UncheckedLoad { elem_stride: 1, elem_ty: Type::Int(IntWidth::U8), .. })), safe, "{src}");
+        }
+    }
+
+    #[test]
+    fn loop_bounds_share_a_preheader_pointer_for_packed_pairs() {
+        let f = scalar_loop(r#"
+            (defn pairs ((xs (ReadSlice I64))) I64
+              (loop ((i 0) (acc 0i64))
+                (if (< (+ i 1) (length xs))
+                    (recur (+ i 2) (+ acc (* (ref xs i) (ref xs (+ i 1)))))
+                    acc)))
+        "#);
+        assert!(!f.effects.contains(Effect::Raise));
+        let entry = &f.blocks[0];
+        let ptr = entry.insts.iter().find(|i| matches!(i.op, InstOp::SliceDataPtr { .. })).unwrap();
+        assert!(!entry.insts.iter().any(|i| matches!(i.op, InstOp::UncheckedLoad { .. })));
+        let Terminator::Jump { target, .. } = entry.term else { panic!() };
+        let Terminator::Branch { then_bb, .. } = f.block(target).term else { panic!() };
+        assert_eq!(f.block(then_bb).insts.iter().filter(|i| matches!(i.op,
+            InstOp::UncheckedLoad { base_ptr, .. } if base_ptr == ptr.result)).count(), 2);
+    }
+
+    #[test]
+    fn loop_bounds_prove_the_guarded_window_not_wrapped_neighbors() {
+        for (start, guard, next, index, safe) in [
+            ("0usize", "(< (+ i 1) (length xs))", "(+ i 2)", "i", true),
+            ("0usize", "(< (+ i 3) (length xs))", "(+ i 4)", "(+ i 2)", true),
+            ("0usize", "(< (+ (* i 4) 3) (length xs))", "(+ i 1)", "(* i 4)", true),
+            ("0usize", "(< (+ (* i 4) 3) (length xs))", "(+ i 1)", "(* 4 i)", true),
+            ("0usize", "(< (+ (* i 4) 3) (length xs))", "(+ i 1)", "(* 8 i)", false),
+            ("0usize", "(< (+ i 1) (length xs))", "(+ i 2)", "(+ i 2)", false),
+            ("0usize", "(< (+ i 1) (length xs))", "(+ i 3)", "i", false),
+            ("start", "(< (+ i 1) (length xs))", "(+ i 2)", "i", false),
+            ("start", "(< (+ i 1) (length xs))", "(+ i 2)", "(+ i 1)", true),
+            ("0usize", "(< i (- (length xs) 1))", "(+ i 1)", "i", false),
+            ("0usize", "(and (> (length xs) 0) (< i (- (length xs) 1)))", "(+ i 1)", "(+ i 1)", true),
+            ("(length xs)", "(>= i 2)", "(- i 2)", "(- i 2)", true),
+            ("(length xs)", "(> i 0)", "(- i 2)", "(- i 1)", false),
+            ("(length xs)", "(> i 0)", "(- i 1)", "i", false),
+        ] {
+            let src = format!(r#"
+                (defn scan ((xs (ReadSlice I64)) (start USize)) I64
+                  (loop ((i {start}) (acc 0i64))
+                    (if {guard} (recur {next} (+ acc (ref xs {index}))) acc)))
+            "#);
+            let func = scalar_loop(&src);
+            assert_eq!(func.effects.contains(Effect::Raise), !safe, "{src}");
+            assert_eq!(func.blocks.iter().flat_map(|b| &b.insts).any(|i|
+                matches!(i.op, InstOp::UncheckedLoad { .. })), safe, "{src}");
+        }
+    }
+
+    #[test]
+    fn loop_bounds_require_a_proof_for_each_slice() {
+        for (predicate, limit, safe) in [
+            ("(<= a b)", "a", true),
+            ("(= a b)", "b", true),
+            ("(>= a b)", "a", false),
+            ("true", "(if (< a b) a b)", true),
+            ("true", "(if (> a b) a b)", false),
+        ] {
+            let src = format!(r#"
+                (defn zip ((xs (ReadSlice I64)) (ys (Slice I64))) Unit
+                  (let ((a (length xs)) (b (length ys)))
+                    (if {predicate}
+                        (let ((n {limit}))
+                          (loop ((i 0usize))
+                            (if (< i n)
+                                (begin (set! ys i (ref xs i)) (recur (+ i 1)))
+                                ())))
+                        ())))
+            "#);
+            let func = scalar_loop(&src);
+            assert_eq!(func.effects.contains(Effect::Raise), !safe, "{src}");
+            assert_eq!(func.blocks.iter().flat_map(|b| &b.insts).any(|i|
+                matches!(i.op, InstOp::UncheckedStore { .. })), safe, "{src}");
+        }
+    }
+
+    #[test]
+    fn loop_unroll_preserves_wrapping_seeds_and_scalar_remainders() {
+        fn execute(f: &SsaFunction, n: i64, seed: i64) -> i64 {
+            let mut values = vec![None; f.next_value as usize];
+            for (&(v, _), k) in f.params.iter().zip([n, seed]) {
+                values[v.0 as usize] = Some(SsaConst::Int(k, IntWidth::I64));
+            }
+            let mut block = &f.blocks[0];
+            for _ in 0..128 {
+                for inst in &block.insts {
+                    let value = match &inst.op {
+                        InstOp::Const(c) => c.clone(),
+                        InstOp::Intrinsic { op, args } => fold_const_bin(*op,
+                            values[args[0].0 as usize].as_ref().unwrap(),
+                            values[args[1].0 as usize].as_ref().unwrap()).unwrap(),
+                        op => panic!("unexpected integer loop operation {op:?}"),
+                    };
+                    values[inst.result.0 as usize] = Some(value);
+                }
+                let (target, args) = match &block.term {
+                    Terminator::Jump { target, args } => (target, args),
+                    Terminator::Branch { cond, then_bb, then_args, else_bb, else_args } => {
+                        let Some(SsaConst::Bool(taken)) = values[cond.0 as usize] else { panic!() };
+                        if taken { (then_bb, then_args) } else { (else_bb, else_args) }
+                    }
+                    Terminator::Return(v) => return const_as_i64(values[v.0 as usize].as_ref().unwrap()).unwrap(),
+                    term => panic!("unexpected loop terminator {term:?}"),
+                };
+                block = f.block(*target);
+                let incoming: Vec<_> = args.iter().map(|v| values[v.0 as usize].clone().unwrap()).collect();
+                assert_eq!(incoming.len(), block.params.len());
+                for (&(p, _), value) in block.params.iter().zip(incoming) {
+                    values[p.0 as usize] = Some(value);
+                }
+            }
+            panic!("integer loop did not terminate")
+        }
+
+        for (start, guard, update, body) in [
+            ("0i64", "(< i n)", "(+ i 1)", "(+ acc (* i i))"),
+            ("n", "(> i 0)", "(- i 2)", "(* i acc)"),
+            ("n", "(< (+ i 1) 21)", "(+ i 3)", "(+ acc (+ i 1))"),
+        ] {
+            let src = format!(r#"
+                (defn reduce ((n I64) (seed I64)) I64
+                  (loop ((i {start}) (acc seed))
+                    (if {guard} (recur {update} {body}) acc)))
+            "#);
+            let scalar = scalar_loop(&src);
+            let mut unrolled = scalar.clone();
+            pass_unroll_counted_loops(&mut unrolled, &mut OptReport::default());
+            let Terminator::Jump { target, .. } = unrolled.blocks[0].term else { panic!() };
+            assert_eq!(unrolled.block(target).params.len(), 3, "{src}");
+            for n in -2..=24 {
+                let seed = i64::MAX - 4;
+                assert_eq!(execute(&unrolled, n, seed), execute(&scalar, n, seed), "{src} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn loop_unroll_keeps_observable_partial_sums_serial() {
+        let mut f = scalar_loop(r#"
+            (defn prefix ((xs (ReadSlice I64))) I64
+              (loop ((i 0usize) (sum 0i64) (previous 0i64))
+                (if (< i (length xs))
+                    (recur (+ i 1) (+ sum (ref xs i)) sum)
+                    previous)))
+        "#);
+        pass_unroll_counted_loops(&mut f, &mut OptReport::default());
+        let Terminator::Jump { target, .. } = f.blocks[0].term else { panic!() };
+        let header = f.block(target);
+        assert_eq!(header.params.len(), 3);
+        let Terminator::Branch { then_bb, .. } = header.term else { panic!() };
+        let latch = f.block(then_bb);
+        let Terminator::Jump { args, .. } = &latch.term else { panic!() };
+        let sums: Vec<_> = latch.insts.iter().filter(|i| i.ty == Type::Int(IntWidth::I64)
+            && matches!(i.op, InstOp::Intrinsic { op: Intrinsic::IntAdd, .. })).collect();
+        assert_eq!(sums.len(), 2);
+        assert_eq!((args[1], args[2]), (sums[1].result, sums[0].result));
     }
 
     #[test]
@@ -4012,6 +3519,60 @@ mod tests {
             assert_eq!(arity(name), 1, "{name}");
         }
         assert_eq!(arity("private"), 0);
+    }
+
+    #[test]
+    fn eliminated_bounds_still_allow_private_storage_to_promote_after_inlining() {
+        let f = scalar_loop(r#"
+            (defn main ((x I64) (y I64)) I64
+              (let ((b (the (Buffer I64) (make-zeroed-buffer 2))))
+                (buffer-set! b 0 x)
+                (buffer-set! b 1 y)
+                (swap-sum b)))
+            (defn swap-sum ((b (Buffer I64))) I64
+              (let ((tmp (buffer-ref b 1)))
+                (buffer-set! b 1 (buffer-ref b 0))
+                (buffer-set! b 0 tmp)
+                (- (buffer-ref b 0) (buffer-ref b 1))))
+        "#);
+        let insts: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+        assert!(f.effects.is_pure(), "{f:#?}");
+        assert!(insts.iter().any(|i| matches!(&i.op,
+            InstOp::Intrinsic { op: Intrinsic::IntSub, args } if args == &[f.params[1].0, f.params[0].0])), "{f:#?}");
+        assert!(!insts.iter().any(|i| matches!(i.op, InstOp::SliceDataPtr { .. } | InstOp::UncheckedLoad { .. }
+            | InstOp::UncheckedStore { .. } | InstOp::Intrinsic { op: Intrinsic::BufNewZeroed, .. })));
+    }
+
+    #[test]
+    fn join_parameters_require_agreement_on_every_backedge() {
+        let (mut ssa, _) = lower_for_test(r#"
+            (defn combine ((n I64) (x I64)) I64
+              (loop ((i n) (a x) (b x) (c x) (dead x))
+                (if (= i 0) (+ a (- b c))
+                    (let ((next (+ b i)))
+                      (if (< i 3)
+                          (recur (- i 1) next next next (+ dead i))
+                          (recur (- i 1) c next next (+ dead i)))))))
+        "#);
+        let f = &mut ssa.functions[0];
+        pass_dce(f, &mut OptReport::default());
+        let Terminator::Jump { target, .. } = f.blocks[0].term else { panic!() };
+        let header = f.block(target);
+        assert_eq!(header.params.len(), 3, "{f:#?}");
+        let mut edges = Vec::new();
+        for block in &f.blocks {
+            visit_edges(&block.term, |dest, args| {
+                if dest == target { edges.push(args); }
+            });
+        }
+        assert_eq!(edges.len(), 3);
+        assert!(edges.iter().all(|args| args.len() == 3));
+        assert_eq!(edges.iter().filter(|args| args[1] != args[2]).count(), 1);
+        let sub = f.blocks.iter().flat_map(|bb| &bb.insts).find_map(|inst| match &inst.op {
+            InstOp::Intrinsic { op: Intrinsic::IntSub, args } if args[0] == header.params[2].0 => Some(args),
+            _ => None,
+        }).unwrap();
+        assert_eq!(sub[0], sub[1]);
     }
 
     #[test]
@@ -4165,13 +3726,132 @@ mod tests {
     }
 
     #[test]
+    fn only_complete_string_scans_replace_the_function_body() {
+        for (init, bound, found) in [("0usize", "s", true), ("1usize", "s", false), ("0usize", "other", false)] {
+            let (module, _, _) = compile_and_opt(&format!(r#"
+                (defn count ((s String) (other String)) USize
+                  (loop ((i {init}) (n 0usize))
+                    (if (< i (string-byte-len {bound}))
+                        (recur (+ i 1usize) (+ n (if (= (string-byte-at s i) 97u8) 1usize 0usize))) n)))
+            "#));
+            assert_eq!(matches!(module.functions[0].vector_idioms.as_slice(),
+                [LoopVectorIdiom::ByteCountScan { .. }]), found, "{init} {bound}");
+        }
+    }
+
+    #[test]
+    fn bounded_search_requires_the_same_limit_and_no_other_observable_access() {
+        for (body, miss, fast) in [
+            ("", "end", true), ("", "lo", false), ("(gc-collect!)", "end", false),
+            ("(string-byte-at s end)", "end", false),
+        ] {
+            let (module, _, _) = compile_and_opt(&format!(r#"
+                (defn find ((s String) (lo USize) (end USize) (b U8)) USize
+                  (loop ((i lo))
+                    (if (< i end) (begin {body} (if (= b (string-byte-at s i)) i (recur (+ i 1usize)))) {miss})))
+            "#));
+            assert_eq!(matches!(module.functions[0].vector_idioms.as_slice(),
+                [LoopVectorIdiom::ByteFindScan { start: Some(_), .. }]), fast, "{body} {miss}");
+        }
+    }
+
+    #[test]
+    fn byte_maps_need_independent_windows_and_no_live_loop_state() {
+        for (initial, step, transform, effect, result, expected) in [
+            (0, 1, "b", "", "out", true),
+            (0, 1, "(if (< (- b 65u8) 26u8) (+ b 32u8) b)", "", "out", true),
+            (0, 1, "(if (= b 222u8) 255u8 b)", "", "out", true),
+            (0, 1, "(if (!= target b) b replacement)", "", "out", true),
+            (0, 1, "(if (= b target) replacement 0u8)", "", "out", false),
+            (0, 1, "(if (= (+ b 1u8) target) replacement b)", "", "out", false),
+            (0, 1, "(if (= b target) (+ b replacement) b)", "", "out", false),
+            (1, 1, "b", "", "out", false),
+            (0, 2, "b", "", "out", false),
+            (0, 1, "b", "(gc-collect!)", "out", false),
+            (0, 1, "(if (< (- b 65u8) 26u8) (+ b 32u8) 9u8)", "", "out", false),
+            (0, 1, "b", "", "(begin (println i) out)", false),
+        ] {
+            let body = format!(r#"
+                (defn copy ((s String) (start USize) (end USize) (target U8) (replacement U8)) (Buffer U8)
+                  (if (or (> start end) (> end (string-byte-len s))) (raise "bounds") ())
+                  (let ((out (the (Buffer U8) (make-zeroed-buffer (- end start)))))
+                    (loop ((i start) (j {initial}usize))
+                      (if (< i end)
+                          (let ((b (string-byte-at s i)))
+                            {effect}
+                            (buffer-set! out j {transform})
+                            (recur (+ i 1usize) (+ j {step}usize))) {result}))))
+            "#);
+            let (ssa, _, _) = compile_and_opt(&body);
+            let f = &ssa.functions[0];
+            assert_eq!(matches!(f.vector_idioms.as_slice(), [LoopVectorIdiom::ByteMap { .. }]), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn buffer_fills_require_invariant_bits_and_no_observable_iteration() {
+        for (ty, write, result, expected) in [
+            ("U32", "(buffer-set! b i seed)", "n", true),
+            ("F32", "(buffer-set! b i -0.0f32)", "n", true),
+            ("Bool", "(buffer-set! b i true)", "n", true),
+            ("String", "(buffer-clear! b i)", "n", true),
+            ("String", "(buffer-set! b i seed)", "n", false),
+            ("USize", "(buffer-set! b i i)", "n", false),
+            ("U8", "(buffer-set! b i seed)", "i", false),
+            ("U8", "(gc-collect!) (buffer-set! b i seed)", "n", false),
+            ("U8", "(buffer-ref b 3usize) (buffer-clear! b i)", "n", false),
+        ] {
+            let src = format!(r#"
+                (defn paint ((b (Buffer {ty})) (n USize) (seed {ty})) USize
+                  (loop ((i 0usize))
+                    (if (< i n) (begin {write} (recur (+ i 1usize))) {result})))
+            "#);
+            let (ssa, _, _) = compile_and_opt(&src);
+            let fills = ssa.functions[0].vector_idioms.iter().any(|idiom| matches!(idiom,
+                LoopVectorIdiom::BufferTransfer { plan: flisp_ir::BufferTransfer {
+                    source: flisp_ir::TransferSource::Fill(_), ..
+                }, .. }));
+            assert_eq!(fills, expected, "{src}");
+        }
+    }
+
+    #[test]
+    fn packed_copy_requires_unit_stride_and_no_observable_loop_state() {
+        for (ty, step, effect, value, result, expected) in [
+            ("U16", 1, "", "x", "n", true),
+            ("F64", 1, "", "x", "n", true),
+            ("String", 1, "", "x", "n", false),
+            ("U16", 2, "", "x", "n", false),
+            ("U16", 1, "(gc-collect!)", "x", "n", false),
+            ("U16", 1, "(buffer-ref b 0usize)", "x", "n", false),
+            ("U16", 1, "", "(+ x 1u16)", "n", false),
+            ("U16", 1, "", "x", "i", false),
+        ] {
+            let src = format!(r#"
+                (defn slide ((b (Buffer {ty})) (n USize) (start USize)) USize
+                  (loop ((i 0usize))
+                    (if (< i n)
+                        (let ((x (buffer-ref b (+ start i))))
+                          {effect}
+                          (buffer-set! b i {value})
+                          (recur (+ i {step}usize)))
+                        {result})))
+            "#);
+            let (ssa, _, _) = compile_and_opt(&src);
+            let regions = &ssa.functions[0].vector_idioms;
+            assert_eq!(matches!(regions.as_slice(), [LoopVectorIdiom::BufferTransfer { .. }]), expected, "{src}");
+        }
+    }
+
+    #[test]
     fn affine_transform_requires_exact_loop_and_effects() {
         for (entry_effect, extra_read, step, extra_param, extra_arg, expected) in [
             ("", "", 1, "", "", true),
             ("(make-buffer 1 0u64)", "", 1, "", "", false),
             ("", "(ref dst i)", 1, "", "", false),
             ("", "", 2, "", "", false),
-            ("", "", 1, "(j 0usize)", "(+ j 1)", false),
+            ("", "", 1, "(j 0usize)", "(+ j 1)", true),
+            ("", "(ref dst j)", 1, "(j 0usize)", "(+ j 2)", false),
         ] {
             let src = format!(r#"
                 (defn transform ((dst (Slice U64)) (src (ReadSlice U64))) Unit

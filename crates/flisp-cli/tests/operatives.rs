@@ -65,6 +65,54 @@ fn reflective_lookup_distinguishes_stamped_bindings_from_overlay_names() {
 }
 
 #[test]
+fn reflected_generic_instances_reuse_host_tags_and_capture_nested_types() {
+    expect_42(r#"
+        (record (Pair T) (left T) (right T))
+        (data (Choice T) Absent (Present T))
+        (defn inspect ((s Syntax) (e Environment)) Any (eval s e))
+        (defn main () I64
+          (let* ((x (make-Pair 19 23)) (y (Present x))
+                 (z (make-Pair "a" "b")) (env (capture-environment x y z))
+                 (got (expect (Pair I64) (inspect (syntax (match y (Absent x) ((Present v) v))) env))))
+            (gc-collect!)
+            (if (and (identical? x got) (string=? (expect String (inspect (syntax (Pair-right z)) env)) "b"))
+                (+ (Pair-left got) (Pair-right got)) 0)))
+    "#);
+}
+
+#[test]
+fn eval_recovers_concrete_fields_and_reuses_instances_created_by_prior_eval() {
+    expect_42(r#"
+        (record (Wrap T) (item T))
+        (record Source (field (Wrap (Wrap I64))))
+        (defn inspect ((s Syntax) (e Environment)) Any (eval s e))
+        (defn main () I64
+          (let* ((nested (make-Wrap (make-Wrap 42)))
+                 (source (make-Source nested))
+                 (first (inspect (syntax (make-Wrap (cell (Source-field source))))
+                                 (capture-environment source)))
+                 (env (capture-environment first)))
+            (gc-collect!)
+            (let ((result (expect (Wrap (Wrap I64))
+                            (inspect (syntax (cell-get (Wrap-item (expect (Wrap (Cell (Wrap (Wrap I64)))) first)))) env))))
+              (if (identical? result nested) (Wrap-item (Wrap-item result)) 0))))
+    "#);
+}
+
+#[test]
+fn recursive_generic_capture_rejects_exponential_type_arguments() {
+    let result = run(r#"
+        (record (Pair A B) (left A) (right B))
+        (defn (grow T) ((x T) (n I64)) I64
+          (if (= n 0) (expect I64 (eval (syntax x) (capture-environment x)))
+                      (grow (make-Pair x x) (- n 1))))
+        (defn main () I64 (grow 42 0))
+    "#);
+    assert!(matches!(&result, Err(RuntimeError::InvalidSyntax(message))
+        if message.contains("nominal type expansion exceeds")), "{result:?}");
+}
+
+#[test]
 fn reflective_closure_keeps_cells_after_eval_returns_and_raises_in_its_caller() {
     expect_42(r#"
         (defn read-syntax ((s Syntax) (e Environment)) Any (eval s e))

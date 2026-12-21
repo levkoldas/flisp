@@ -21,6 +21,7 @@ mod layouts;
 mod object;
 mod strings;
 mod types;
+mod vector;
 pub use object::{WasmObject, WasmObjectInfo, inspect_wasm_object};
 pub(crate) use object::link as link_objects;
 use bigint::{BigIntHelper, BigIntRuntime};
@@ -1996,6 +1997,7 @@ struct Value<'a> {
     local: Option<usize>,
     null: bool,
     nullable_param: bool,
+    shift_count: Option<u8>,
     array_ptr: Option<ArrayAddress<'a>>,
 }
 
@@ -2109,7 +2111,8 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
             }
         }
 
-        self.declare_locals(&dom)?;
+        let mut packet = vector::Packet::new(self.func);
+        self.declare_locals(&dom, packet.as_mut())?;
         if let Some(locations) = &mut self.locations {
             locations.begin_function(&self.func.name, &self.func.param_names, self.out.len());
             for (idx, &(_pv, ref pty)) in self.func.params.iter().enumerate() {
@@ -2183,7 +2186,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 }
             }
         }
-        let ends_with_loop = self.emit_tree(&dom, &headers)?;
+        let ends_with_loop = self.emit_tree(&dom, &headers, packet.as_ref())?;
         if ends_with_loop && self.wasm_result.is_some() {
             // Wasm validation does not propagate stack polymorphism out of a loop.
             self.out.push(UNREACHABLE);
@@ -2195,32 +2198,45 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
         Ok(())
     }
 
-    /// Lower recognized vectorizable slice idioms (`U64SumReduction`, `ByteSumReduction`,
-    /// `ByteCountScan`, `ByteFindScan`, `U64AffineTransform`) directly to WebAssembly
-    /// Fixed-Width `v128` SIMD (`0xFD` prefix) on WasmGC slice arrays.
+    fn simd_range(
+        &mut self, elem: &Type, owner: usize, start: Option<usize>, cursor: usize, end: usize,
+    ) -> Result<()> {
+        if self.func.params[0].1 == Type::String {
+            index(self.out, GET, 0);
+            index(self.out, 0x22, owner);
+            self.out.extend([GC, ARRAY_LEN]);
+        } else {
+            let view = self.types.view_repr(elem)?;
+            self.view_field(0, view, VIEW_OWNER);
+            index(self.out, SET, owner);
+            self.view_field(0, view, VIEW_START);
+            if let Some(slot) = start { index(self.out, 0x22, slot); }
+            index(self.out, 0x22, cursor);
+            self.view_field(0, view, VIEW_LENGTH);
+            self.out.push(0x6a);
+        }
+        index(self.out, SET, end);
+        Ok(())
+    }
+
     fn try_emit_simd_idiom(&mut self) -> Result<bool> {
         if self.func.is_closure_fn
-            || self.func.vector_idioms.len() != 1
             || self.func.vectorizable_loops.len() != 1
+            || self.wasm_result != Some(WasmType::Scalar(I64))
+            || !matches!(self.func.vector_idioms.as_slice(), [
+                LoopVectorIdiom::U64SumReduction { .. } | LoopVectorIdiom::ByteSumReduction { .. }
+                | LoopVectorIdiom::ByteCountScan { .. } | LoopVectorIdiom::ByteFindScan { .. }
+            ])
         {
-            return Ok(false);
-        }
-        let is_affine = matches!(
-            self.func.vector_idioms[0],
-            LoopVectorIdiom::U64AffineTransform { .. }
-        );
-        if is_affine {
-            if self.wasm_result.is_some() {
-                return Ok(false);
-            }
-        } else if self.wasm_result != Some(WasmType::Scalar(I64)) {
             return Ok(false);
         }
         let Some((first_param, first_ty)) = self.func.params.first() else {
             return Ok(false);
         };
-        let Some(elem) = slice_element_type(first_ty) else {
-            return Ok(false);
+        let elem = match first_ty {
+            Type::String => &Type::Int(IntWidth::U8),
+            Type::ReadSlice(elem) | Type::Slice(elem) => elem.as_ref(),
+            _ => return Ok(false),
         };
         let mut consts = HashMap::<ValueId, i64>::new();
         for bb in &self.func.blocks {
@@ -2254,7 +2270,6 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 let Some(&init_val) = consts.get(init_acc) else {
                     return Ok(false);
                 };
-                let view = self.types.view_repr(elem)?;
                 let WasmType::Ref(arr_heap) = self.types.array_repr(elem)? else {
                     return Ok(false);
                 };
@@ -2275,15 +2290,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 if let Some(locations) = &mut self.locations {
                     locations.begin_function(&self.func.name, &self.func.param_names, self.out.len());
                 }
-                // arr = view.owner; i = view.start; end = i + view.length
-                self.view_field(0, view, VIEW_OWNER);
-                index(self.out, SET, 1);
-                self.view_field(0, view, VIEW_START);
-                index(self.out, SET, 2);
-                index(self.out, GET, 2);
-                self.view_field(0, view, VIEW_LENGTH);
-                self.out.push(0x6a); // i32.add
-                index(self.out, SET, 3);
+                self.simd_range(elem, 1, None, 2, 3)?;
 
                 // vacc = v128.const [init_val, 0]
                 simd_op(self.out, 12); // v128.const
@@ -2419,7 +2426,6 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 if needle_imm.is_some() && self.func.params.len() != 1 {
                     return Ok(false);
                 }
-                let view = self.types.view_repr(elem)?;
                 let WasmType::Ref(arr_heap) = self.types.array_repr(elem)? else {
                     return Ok(false);
                 };
@@ -2444,14 +2450,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 if let Some(locations) = &mut self.locations {
                     locations.begin_function(&self.func.name, &self.func.param_names, self.out.len());
                 }
-                self.view_field(0, view, VIEW_OWNER);
-                index(self.out, SET, l_arr);
-                self.view_field(0, view, VIEW_START);
-                index(self.out, SET, l_i);
-                index(self.out, GET, l_i);
-                self.view_field(0, view, VIEW_LENGTH);
-                self.out.push(0x6a);
-                index(self.out, SET, l_end);
+                self.simd_range(elem, l_arr, None, l_i, l_end)?;
                 if let Some(imm) = needle_imm {
                     int_const(self.out, I32, imm & 0xFF);
                 } else {
@@ -2537,7 +2536,6 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 let Some(&init_val) = consts.get(init_acc) else {
                     return Ok(false);
                 };
-                let view = self.types.view_repr(elem)?;
                 let WasmType::Ref(arr_heap) = self.types.array_repr(elem)? else {
                     return Ok(false);
                 };
@@ -2556,14 +2554,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 if let Some(locations) = &mut self.locations {
                     locations.begin_function(&self.func.name, &self.func.param_names, self.out.len());
                 }
-                self.view_field(0, view, VIEW_OWNER);
-                index(self.out, SET, 1);
-                self.view_field(0, view, VIEW_START);
-                index(self.out, SET, 2);
-                index(self.out, GET, 2);
-                self.view_field(0, view, VIEW_LENGTH);
-                self.out.push(0x6a);
-                index(self.out, SET, 3);
+                self.simd_range(elem, 1, None, 2, 3)?;
                 simd_op(self.out, 12); // v128.const [init_val, 0]
                 self.out.extend_from_slice(&init_val.to_le_bytes());
                 self.out.extend_from_slice(&0u64.to_le_bytes());
@@ -2644,6 +2635,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 slice_param,
                 needle,
                 not_found,
+                start: None,
                 ..
             } if first_param == slice_param && *elem == Type::Int(IntWidth::U8) => {
                 let needle_imm = consts.get(needle).copied();
@@ -2659,12 +2651,13 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 let nf_imm = consts.get(not_found).copied();
                 let nf_is_len = self.func.blocks.iter().flat_map(|b| &b.insts).any(|i| {
                     i.result == *not_found
-                        && matches!(i.op, InstOp::SliceLen(s) if s == *slice_param)
+                        && (matches!(i.op, InstOp::SliceLen(s) if s == *slice_param)
+                            || matches!(&i.op, InstOp::Intrinsic { op: Intrinsic::StrByteLen, args }
+                                if args.as_slice() == [*slice_param]))
                 });
                 if nf_imm.is_none() && !nf_is_len {
                     return Ok(false);
                 }
-                let view = self.types.view_repr(elem)?;
                 let WasmType::Ref(arr_heap) = self.types.array_repr(elem)? else {
                     return Ok(false);
                 };
@@ -2688,15 +2681,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 if let Some(locations) = &mut self.locations {
                     locations.begin_function(&self.func.name, &self.func.param_names, self.out.len());
                 }
-                self.view_field(0, view, VIEW_OWNER);
-                index(self.out, SET, l_arr);
-                self.view_field(0, view, VIEW_START);
-                index(self.out, 0x22, l_start);
-                index(self.out, SET, l_i);
-                index(self.out, GET, l_start);
-                self.view_field(0, view, VIEW_LENGTH);
-                self.out.push(0x6a);
-                index(self.out, SET, l_end);
+                self.simd_range(elem, l_arr, Some(l_start), l_i, l_end)?;
                 if let Some(imm) = needle_imm {
                     int_const(self.out, I32, imm & 0xFF);
                 } else {
@@ -2774,190 +2759,10 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 if let Some(imm) = nf_imm {
                     int_const(self.out, I64, imm);
                 } else {
-                    self.view_field(0, view, VIEW_LENGTH);
-                    self.out.push(0xad);
+                    index(self.out, GET, l_end);
+                    index(self.out, GET, l_start);
+                    self.out.extend([0x6b, 0xad]);
                 }
-                self.out.push(END);
-                if let Some(locations) = &mut self.locations {
-                    locations.end_function(self.out.len());
-                }
-                Ok(true)
-            }
-            LoopVectorIdiom::U64AffineTransform {
-                dst,
-                src,
-                backward,
-                scale,
-                bias,
-                ..
-            } if self.func.params.len() == 2
-                && !*backward
-                && matches!(elem, Type::Int(w) if w.bits() == 64) =>
-            {
-                let dst_param = if self.func.params[0].0 == *dst {
-                    0
-                } else if self.func.params[1].0 == *dst {
-                    1
-                } else {
-                    return Ok(false);
-                };
-                let src_param = 1 - dst_param;
-                if self.func.params[src_param].0 != *src {
-                    return Ok(false);
-                }
-                let view = self.types.view_repr(elem)?;
-                let WasmType::Ref(arr_heap) = self.types.array_repr(elem)? else {
-                    return Ok(false);
-                };
-                // Locals: params 0, 1;
-                // 2 = dst_arr, 3 = src_arr;
-                // 4 = di, 5 = si, 6 = len, 7 = k (i32);
-                // 8 = vtmp, 9 = vscale, 10 = vbias (v128)
-                uleb(self.out, 3);
-                uleb(self.out, 2);
-                self.value_type(WasmType::Ref(arr_heap), true);
-                uleb(self.out, 4);
-                self.out.push(I32);
-                uleb(self.out, 3);
-                self.out.push(V128);
-
-                if let Some(locations) = &mut self.locations {
-                    locations.begin_function(&self.func.name, &self.func.param_names, self.out.len());
-                }
-                self.view_field(dst_param, view, VIEW_OWNER);
-                index(self.out, SET, 2);
-                self.view_field(src_param, view, VIEW_OWNER);
-                index(self.out, SET, 3);
-                self.view_field(dst_param, view, VIEW_START);
-                index(self.out, SET, 4);
-                self.view_field(src_param, view, VIEW_START);
-                index(self.out, SET, 5);
-                self.view_field(src_param, view, VIEW_LENGTH);
-                index(self.out, SET, 6);
-
-                // Bounds check: if dst.len < src.len -> fall through to scalar bounds-raising loop
-                // Wait: raise exact BoundsError if dst.len < src.len!
-                self.view_field(dst_param, view, VIEW_LENGTH);
-                index(self.out, GET, 6);
-                self.out.push(0x49); // i32.lt_u
-                self.raise_text_if("BoundsError: affine transform destination shorter than source")?;
-
-                if *scale != 1 {
-                    int_const(self.out, I64, *scale as i64);
-                    simd_op(self.out, 18); // i64x2.splat
-                    index(self.out, SET, 9);
-                }
-                if *bias != 0 {
-                    int_const(self.out, I64, *bias as i64);
-                    simd_op(self.out, 18); // i64x2.splat
-                    index(self.out, SET, 10);
-                }
-                int_const(self.out, I32, 0);
-                index(self.out, SET, 7);
-
-                // Safe SIMD condition: different backing arrays OR di <= si OR (di - si) >= len
-                index(self.out, GET, 2);
-                index(self.out, GET, 3);
-                self.out.extend([0xd3, 0x45]); // ref.eq; i32.eqz (disjoint arrays)
-                index(self.out, GET, 4);
-                index(self.out, GET, 5);
-                self.out.push(0x4d); // di <= si
-                self.out.push(0x72); // i32.or
-                index(self.out, GET, 4);
-                index(self.out, GET, 5);
-                self.out.push(0x6b); // di - si
-                index(self.out, GET, 6);
-                self.out.push(0x4f); // (di - si) >= len
-                self.out.extend([0x72, 0x04, EMPTY]); // i32.or; if safe_for_simd
-
-                // 2-lane i64x2 SIMD loop while (len - k) >= 2
-                self.out.extend([0x02, EMPTY, 0x03, EMPTY]);
-                index(self.out, GET, 6);
-                index(self.out, GET, 7);
-                self.out.push(0x6b);
-                int_const(self.out, I32, 2);
-                self.out.extend([0x49, 0x0d, 1]);
-                simd_op(self.out, 12);
-                self.out.extend_from_slice(&[0u8; 16]);
-                index(self.out, GET, 3);
-                index(self.out, GET, 5);
-                index(self.out, GET, 7);
-                self.out.push(0x6a);
-                self.gc_index(ARRAY_GET, arr_heap);
-                simd_op(self.out, 30);
-                self.out.push(0);
-                index(self.out, GET, 3);
-                index(self.out, GET, 5);
-                index(self.out, GET, 7);
-                self.out.push(0x6a);
-                int_const(self.out, I32, 1);
-                self.out.push(0x6a);
-                self.gc_index(ARRAY_GET, arr_heap);
-                simd_op(self.out, 30);
-                self.out.push(1);
-                if *scale != 1 {
-                    index(self.out, GET, 9);
-                    simd_op(self.out, 213); // i64x2.mul
-                }
-                if *bias != 0 {
-                    index(self.out, GET, 10);
-                    simd_op(self.out, 206); // i64x2.add
-                }
-                index(self.out, SET, 8);
-                index(self.out, GET, 2);
-                index(self.out, GET, 4);
-                index(self.out, GET, 7);
-                self.out.push(0x6a);
-                index(self.out, GET, 8);
-                simd_op(self.out, 29);
-                self.out.push(0);
-                self.gc_index(ARRAY_SET, arr_heap);
-                index(self.out, GET, 2);
-                index(self.out, GET, 4);
-                index(self.out, GET, 7);
-                self.out.push(0x6a);
-                int_const(self.out, I32, 1);
-                self.out.push(0x6a);
-                index(self.out, GET, 8);
-                simd_op(self.out, 29);
-                self.out.push(1);
-                self.gc_index(ARRAY_SET, arr_heap);
-                index(self.out, GET, 7);
-                int_const(self.out, I32, 2);
-                self.out.push(0x6a);
-                index(self.out, SET, 7);
-                self.out.extend([0x0c, 0, END, END]);
-                self.out.push(END); // end if safe_for_simd
-
-                // Scalar tail (or full aliased forward scalar loop)
-                self.out.extend([0x02, EMPTY, 0x03, EMPTY]);
-                index(self.out, GET, 7);
-                index(self.out, GET, 6);
-                self.out.extend([0x4f, 0x0d, 1]);
-                index(self.out, GET, 2);
-                index(self.out, GET, 4);
-                index(self.out, GET, 7);
-                self.out.push(0x6a);
-                index(self.out, GET, 3);
-                index(self.out, GET, 5);
-                index(self.out, GET, 7);
-                self.out.push(0x6a);
-                self.gc_index(ARRAY_GET, arr_heap);
-                if *scale != 1 {
-                    int_const(self.out, I64, *scale as i64);
-                    self.out.push(0x7e);
-                }
-                if *bias != 0 {
-                    int_const(self.out, I64, *bias as i64);
-                    self.out.push(0x7c);
-                }
-                self.gc_index(ARRAY_SET, arr_heap);
-                index(self.out, GET, 7);
-                int_const(self.out, I32, 1);
-                self.out.push(0x6a);
-                index(self.out, SET, 7);
-                self.out.extend([0x0c, 0, END, END]);
-
                 self.out.push(END);
                 if let Some(locations) = &mut self.locations {
                     locations.end_function(self.out.len());
@@ -2968,7 +2773,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
         }
     }
 
-    fn declare_locals(&mut self, dom: &DomTree) -> Result<()> {
+    fn declare_locals(&mut self, dom: &DomTree, packet: Option<&mut vector::Packet<'_>>) -> Result<()> {
         let env = usize::from(self.func.is_closure_fn);
         self.locals = usize::from(self.func.is_closure_fn && !self.flat);
         for (idx, (id, ty)) in self.func.params[env..].iter().enumerate() {
@@ -2976,7 +2781,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
             let local = repr.map(|_| { let i = self.locals; self.locals += 1; i });
             let nullable_param = matches!(repr, Some(WasmType::Ref(_)))
                 && self.func.optional_payload_params.contains(&((env + idx) as u32));
-            self.values.insert(*id, Value { ty, local, null: false, nullable_param, array_ptr: None });
+            self.values.insert(*id, Value { ty, local, null: false, nullable_param, shift_count: None, array_ptr: None });
         }
         let capture_base = self.locals;
         if self.flat {
@@ -3002,7 +2807,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 if let Some(InstOp::LoadCapture { env_ptr, index }) = op {
                     if self.flat {
                         let local = self.capture_param(*env_ptr, *index as usize, ty)?.map(|slot| capture_base + slot);
-                        self.values.insert(value, Value { ty, local, null, nullable_param: false, array_ptr: None });
+                        self.values.insert(value, Value { ty, local, null, nullable_param: false, shift_count: None, array_ptr: None });
                         continue;
                     }
                     load_environment |= *ty != Type::Unit;
@@ -3019,7 +2824,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                     _ => returned == Some(value),
                 };
                 if erased {
-                    self.values.insert(value, Value { ty, local: None, null, nullable_param: false, array_ptr: None });
+                    self.values.insert(value, Value { ty, local: None, null, nullable_param: false, shift_count: None, array_ptr: None });
                     continue;
                 }
                 if let Some(InstOp::Intrinsic { op: iop, .. }) = op {
@@ -3052,7 +2857,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                         if input.null {
                             return Err("array data pointer cannot use an uninitialized value".into());
                         }
-                        sequence_type(input.ty).then_some(ArrayAddress {
+                        (sequence_type(input.ty) || *input.ty == Type::String).then_some(ArrayAddress {
                             sequence: input.ty, stride: *elem_stride, source: *slice,
                         })
                     }
@@ -3074,7 +2879,11 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                     assigned.push((value, group, *count));
                     *count += 1;
                 }
-                self.values.insert(value, Value { ty, local: None, null, nullable_param: false, array_ptr });
+                let shift_count = match op {
+                    Some(InstOp::Const(SsaConst::UInt(n, IntWidth::U32))) => u8::try_from(*n).ok(),
+                    _ => None,
+                };
+                self.values.insert(value, Value { ty, local: None, null, nullable_param: false, shift_count, array_ptr });
             }
         }
         let load_environment = load_environment && self.func.is_closure_fn;
@@ -3085,7 +2894,8 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 + usize::from(text_scan)
                 + usize::from(has_str_from_bytes)
                 + usize::from(catches_exception)
-                + usize::from(uses_platform),
+                + usize::from(uses_platform)
+                + packet.as_ref().map_or(0, |_| vector::Packet::LOCAL_GROUPS),
         );
         for (kind, count) in &mut groups {
             uleb(self.out, *count);
@@ -3125,6 +2935,9 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
             self.platform_status = Some(self.locals);
             self.locals += 1;
         }
+        if let Some(packet) = packet {
+            packet.declare(self)?;
+        }
         for (value, group, offset) in assigned {
             self.values.get_mut(&value).unwrap().local = Some(groups[group].1 + offset);
         }
@@ -3136,7 +2949,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
     // a forward target, and a loop wraps the subtree of a dominating backedge
     // target. Unlike Ramsey's inline arms we lay out siblings as a sequence;
     // only the first child can be reached by fallthrough from its parent.
-    fn emit_tree(&mut self, dom: &DomTree, headers: &[bool]) -> Result<bool> {
+    fn emit_tree(&mut self, dom: &DomTree, headers: &[bool], packet: Option<&vector::Packet<'_>>) -> Result<bool> {
         enum Event { Node(BlockId), End(BlockId) }
         let mut pending = vec![Event::Node(BlockId(0))];
         let mut ends_with_loop = false;
@@ -3151,6 +2964,9 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
             };
             ends_with_loop = false;
             if headers[id.0 as usize] {
+                if let Some(packet) = packet.filter(|p| p.header == id) {
+                    packet.emit(self)?;
+                }
                 self.open_label(0x03, id); // loop
                 pending.push(Event::End(id));
             }
@@ -3225,6 +3041,15 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
         Ok(())
     }
 
+    fn forward_value(&mut self, id: ValueId) -> Result<()> {
+        if let Some(local) = self.value(id)?.local {
+            index(self.out, GET, local);
+            Ok(())
+        } else {
+            self.argument(id, true)
+        }
+    }
+
     fn expect(&self, id: ValueId, ty: &Type) -> Result<()> {
         let actual = self.value(id)?.ty;
         if !compatible(actual, ty, self.types.definitions()) {
@@ -3243,7 +3068,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
         for (&arg, &(param, ref ty)) in args.iter().zip(params) {
             self.expect(arg, ty)?;
             if param != arg {
-                self.get(arg)?;
+                self.forward_value(arg)?;
             }
         }
         for (&arg, &(param, _)) in args.iter().zip(params).rev() {
@@ -3453,7 +3278,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                     self.values.get_mut(&inst.result).unwrap().local = local;
                     return Ok(());
                 }
-                self.get(*v)?;
+                self.forward_value(*v)?;
             }
             InstOp::Intrinsic { op: Intrinsic::BufFreeze, args }
                 if let ([source], Type::FrozenBuffer(elem)) = (args.as_slice(), &inst.ty) =>
@@ -3499,12 +3324,12 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 self.expect(*then_val, &inst.ty)?;
                 self.expect(*else_val, &inst.ty)?;
                 if let Some(kind) = self.types.repr(&inst.ty)? {
-                    self.get(*then_val)?;
-                    self.get(*else_val)?;
+                    self.forward_value(*then_val)?;
+                    self.forward_value(*else_val)?;
                     self.get(*cond)?;
-                    if matches!(kind, WasmType::Ref(_)) {
-                        self.out.extend([0x1c, 1]); // typed select, one result
-                        self.value_type(kind, false);
+                    if matches!(kind, WasmType::Ref(_) | WasmType::NullableRef(_)) {
+                        self.out.extend([0x1c, 1]);
+                        self.value_type(kind, true);
                     } else {
                         self.out.push(0x1b);
                     }
@@ -3715,6 +3540,16 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
             (value.ty, value.local)
         };
         let local = local.expect("array operand has a Wasm local");
+        if *ty == Type::String {
+            if store || stride != Some(1) || *elem != Type::Int(IntWidth::U8) {
+                return Err("strings support only read-only byte access".into());
+            }
+            self.expect(subscript, &USIZE)?;
+            index(self.out, GET, local);
+            self.get(subscript)?;
+            self.out.push(0xa7);
+            return Ok(self.types.string_heap());
+        }
         if store && matches!(ty, Type::ReadSlice(_) | Type::FrozenBuffer(_)) {
             return Err("cannot mutate read-only slice or frozen buffer".into());
         }
@@ -5482,13 +5317,6 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 self.expect(b, ty)?;
                 let k = int_repr(*w);
                 let signed = w.is_signed();
-                let arithmetic = match op {
-                    IntAdd => 0x6a, IntSub => 0x6b, IntMul => 0x6c,
-                    IntDiv => 0x6d + u8::from(!signed),
-                    IntRem => 0x6f + u8::from(!signed),
-                    BitAnd => 0x71, BitOr => 0x72, BitXor => 0x73,
-                    _ => unreachable!(),
-                };
                 let divides = matches!(op, IntDiv | IntRem);
                 if divides {
                     self.get(b)?;
@@ -5509,7 +5337,11 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 }
                 self.get(a)?;
                 self.get(b)?;
-                self.int_op(k, arithmetic);
+                match op {
+                    IntDiv => self.int_op(k, 0x6d + u8::from(!signed)),
+                    IntRem => self.int_op(k, 0x6f + u8::from(!signed)),
+                    _ => self.arithmetic(k, op),
+                }
                 if matches!(op, IntAdd | IntSub | IntMul) {
                     self.normalize(*w);
                 }
@@ -5642,10 +5474,6 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
             (FAdd | FSub | FMul | FDiv | FMin | FMax, &[a, b], Type::Float(w)) => {
                 self.expect(a, ty)?;
                 self.expect(b, ty)?;
-                let offset = if *w == FloatWidth::F64 { 0x0e } else { 0 };
-                let opcode = match op {
-                    FAdd => 0x92, FSub => 0x93, FMul => 0x94, FDiv => 0x95, FMin => 0x96, _ => 0x97,
-                };
                 let number_minmax = matches!(op, FMin | FMax);
                 if number_minmax {
                     // Unlike Wasm min/max, Flisp's min/max ignore a single NaN.
@@ -5656,7 +5484,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
                 }
                 self.get(a)?;
                 self.get(b)?;
-                self.out.push(opcode + offset);
+                self.arithmetic(if *w == FloatWidth::F64 { F64 } else { F32 }, op);
                 if number_minmax {
                     let ne = if *w == FloatWidth::F64 { 0x62 } else { 0x5c };
                     for v in [b, a] {
@@ -5756,6 +5584,17 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
         self.out.push(i32_opcode + if kind == I64 { 0x12 } else { 0 });
     }
 
+    fn arithmetic(&mut self, kind: u8, op: Intrinsic) {
+        use Intrinsic::*;
+        let code = match op {
+            IntAdd => 0x6a, IntSub => 0x6b, IntMul => 0x6c,
+            BitAnd => 0x71, BitOr => 0x72, BitXor => 0x73,
+            FAdd => 0x92, FSub => 0x93, FMul => 0x94, FDiv => 0x95, FMin => 0x96, FMax => 0x97,
+            _ => unreachable!(),
+        };
+        self.out.push(code + match kind { I64 => 0x12, F64 => 0x0e, _ => 0 });
+    }
+
     fn int_cmp(&mut self, kind: u8, i32_opcode: u8) {
         self.out.push(i32_opcode + if kind == I64 { 0x0b } else { 0 });
     }
@@ -5815,7 +5654,7 @@ impl<'a, 'b> FunctionEmitter<'a, 'b> {
         use Intrinsic::*;
         let kind = int_repr(width);
         let bits = width.bits();
-        if matches!(op, Shl | Shr) {
+        if matches!(op, Shl | Shr) && self.value(n)?.shift_count.is_none_or(|count| u32::from(count) >= bits) {
             // Unlike Flisp shifts, Wasm masks its shift count.
             self.get(n)?;
             int_const(self.out, I32, i64::from(bits));
